@@ -76,13 +76,23 @@ export const BOSS = {
   fire: { wind: 0.75, windRage: 0.5, dur: 1.6, R: 4.8, half: 0.62, turn: 1.0, turnRage: 1.5, tick: 0.2, dmg: 6, guard: 9, knock: 1.2 },
 };
 
-// Adaptation au nombre de joueurs (à deux) : chacun doit subir autant qu'en solo (dégâts reçus par héros,
-// durée des salles). Réglée avec tools/equilibrage.mjs (héros joués par l'IA, mêmes salles seul et à deux).
-// count/cap : nombre d'ennemis des salles normales ; hp, pow : PV et dégâts des ennemis ; boss* : boss ;
+// Adaptation au nombre de joueurs : chacun doit subir autant qu'en solo (dégâts reçus par héros,
+// durée des salles). Réglée avec tools/equilibrage.mjs (héros joués par l'IA, mêmes salles seul et à plusieurs).
+// Valeurs pour deux joueurs ; chaque joueur de plus (3e, 4e) ajoute xxxMore (sinon le même écart qu'à deux) :
+// count/cap : nombre d'ennemis des salles normales (cap : +capStep par joueur au-delà de 2) ; hp, pow : PV et
+// dégâts des ennemis ; boss* : boss (bossCd : attente entre deux attaques spéciales, au moins bossCdMin) ;
 // escort/escortCap : escorte du chef orc
-export const COOP = { count: 2, cap: 10, hp: 1.3, pow: 1.25, bossHp: 2.2, bossPow: 2, bossCd: 0.6, escort: 1.5, escortCap: 6 };
-// multiplicateur de COOP pour np joueurs (1 en solo)
-const coop = (np, k) => (np > 1 ? COOP[k] : 1);
+export const COOP = { count: 2, cap: 10, capStep: 2, hp: 1.3, pow: 1.25, bossHp: 2.2, bossPow: 2, bossCd: 0.6, bossCdMin: 0.4,
+  escort: 1.5, escortCap: 6, powMore: 0.4, bossPowMore: 0.75, hpMore: 0.35, bossHpMore: 1 };
+export const MAX_PLAYERS = 4;
+// multiplicateur de COOP pour np joueurs (1 en solo, COOP[k] à deux, puis xxxMore par joueur de plus)
+export function coop(np, k) {
+  if (np < 2) return 1;
+  if (k === 'bossCd') return Math.max(COOP.bossCdMin, 1 / (1 + (1 / COOP.bossCd - 1) * (np - 1)));
+  if (k === 'cap') return COOP.cap + COOP.capStep * (np - 2);
+  if (k === 'escortCap') return COOP.escortCap + 2 * (np - 2);
+  return COOP[k] + (np - 2) * (COOP[k + 'More'] ?? COOP[k] - 1);
+}
 
 // Héros jouables, chacun avec un petit trait (appliqué par equip)
 export const HEROES = {
@@ -179,7 +189,7 @@ export function equip(p, kind, wpn = defaultWeapon(kind)) {
 }
 function newHero(i, kind, wpn) {
   // team : 0 = camp des héros (héros et chiens invoqués), 1 = ennemis ; owner : maître d'un chien
-  const p = Object.assign(newFighter(i), { foe: '', size: 1, boss: false, boons: '', trapT: 0, pad: -1, shop: 0, shopIn: 0, team: 0, owner: -1, kills: 0, down: 0, revT: 0 });
+  const p = Object.assign(newFighter(i), { foe: '', size: 1, boss: false, boons: '', trapT: 0, pad: -1, shop: 0, shopIn: 0, team: 0, owner: -1, kills: 0, down: 0, revT: 0, gone: 0 });
   equip(p, kind, wpn);
   return p;
 }
@@ -195,7 +205,7 @@ const inRect = (s, x, z, m = 0) => x > s.x0 - m && x < s.x1 + m && z > s.z0 - m 
 const span = (a, b, sg) => { const p = sg * a * TILE, q = sg * b * TILE; return [Math.min(p, q) - TILE / 2, Math.max(p, q) + TILE / 2]; };
 
 export class DungeonSim extends Sim {
-  // kinds : personnage de chaque héros (1 ou 2) ; wpns : leurs armes (par défaut : celle du personnage)
+  // kinds : personnage de chaque héros (1 à MAX_PLAYERS) ; wpns : leurs armes (par défaut : celle du personnage)
   // unlocked : héros débloqués de chaque joueur (listes d'identifiants), ou null = tous (tests, outils).
   // Ce n'est pas de l'état : identique chez les deux joueurs en ligne (transmis au lancement).
   constructor(seed = 1, kinds = ['soldier'], wpns = [], unlocked = null) {
@@ -205,7 +215,8 @@ export class DungeonSim extends Sim {
     this.f = kinds.map((k, i) => newHero(i, this.canPick(i, k) ? k : FIRST_HERO, wpns[i]));
     this.inp = this.f.map(() => newInput());
     this.g = { phase: 'menu', np: kinds.length, room: 0, kills: 0, t: 0, clock: 0, slow: 1, slowT: 0, hitstop: 0, frame: 0,
-      exitOpen: false, chest: 0, chestX: 0, chestZ: 0, o0: '', o1: '', o2: '', pick0: -1, pick1: -1, flagEnd: false };
+      exitOpen: false, chest: 0, chestX: 0, chestZ: 0, o0: '', o1: '', o2: '', flagEnd: false };
+    this.resetPicks();
     // exit : mur de la porte de sortie ('z' : mur z = -R, 'x' : mur x = -R) ; on entre par le mur opposé
     this.room = { exit: 'z', obs: [], surf: [], traps: [], boss: false };
     this.ais = [];
@@ -219,6 +230,26 @@ export class DungeonSim extends Sim {
   // chiens vivants invoqués par le héros h
   dogsOf(h) { let n = 0; for (const e of this.f) if (e.owner === h && e.state !== 'dead') n++; return n; }
   get offer() { return [this.g.o0, this.g.o1, this.g.o2]; }
+  // choix de bénédiction de chaque héros (g.pick0, g.pick1… : -1 = pas encore choisi)
+  resetPicks() { for (let h = 0; h < this.g.np; h++) this.g['pick' + h] = -1; }
+  // position de départ du héros i sur une ligne de héros espacés de gap, centrée sur c
+  lineup(i, gap, c = 0) { return c + (i - (this.g.np - 1) / 2) * gap; }
+
+  // le joueur du héros i a quitté la partie en ligne : son héros disparaît pour de bon (mêmes effets
+  // chez tous, appliqué par l'hôte à l'état qu'il renvoie aux autres)
+  leave(i) {
+    const p = this.f[i];
+    if (!p || !this.isHero(p) || p.gone) return;
+    Object.assign(p, { gone: 1, down: 0, revT: 0, hp: 0, shop: 0, shopIn: 0, vx: 0, vz: 0 });
+    p.state = 'dead';
+    p.resetN++;
+    for (const e of this.f) if (e.owner === i && e.state !== 'dead') { e.hp = 0; this.die(e); }
+    // plus personne debout : fin de la partie
+    const g = this.g;
+    if (!this.heroes.some((h) => h.state !== 'dead') && g.phase !== 'hub' && g.phase !== 'dead' && g.phase !== 'end') {
+      g.phase = 'dead'; g.t = 0; g.flagEnd = false;
+    }
+  }
 
   start() { this.g.room = 0; this.g.kills = 0; for (const p of this.heroes) p.kills = 0; this.newRoom(); }
 
@@ -233,7 +264,8 @@ export class DungeonSim extends Sim {
     for (const [x, z] of [[5.3, -2.4], [5.3, -1.2], [5.3, 5.3]]) obs.push({ x, z, r: OBS_R.barrel, kind: 'barrel' });
     this.room = { exit: 'z', obs, surf: [], traps: [], boss: false, hub: true, pads: HUB_PADS };
     this.heroes.forEach((p, i) => {
-      const x = this.g.np > 1 ? (i ? 1.6 : 0.4) : 1, yaw = Math.PI * 0.75;
+      if (p.gone) return;
+      const x = this.lineup(i, 1.2, 1), yaw = Math.PI * 0.75;
       Object.assign(p, { x, y: 0, z: 2.5, vx: 0, vy: 0, vz: 0, yaw, visTarget: yaw, pad: -1, shop: 0, shopIn: 0, down: 0, revT: 0 });
       p.resetN++;
       this.toIdle(p);
@@ -396,7 +428,8 @@ export class DungeonSim extends Sim {
     // les héros entrent par le mur opposé à la sortie (les héros tombés se relèvent)
     const ent = ROOM_R - 0.7;
     this.heroes.forEach((p, i) => {
-      const off = np > 1 ? (i ? 0.8 : -0.8) : 0;
+      if (p.gone) return;
+      const off = this.lineup(i, np > 2 ? 1.3 : 1.6);
       const [px, pz, yaw] = exit === 'z' ? [off, ent, Math.PI] : [ent, off, -Math.PI / 2];
       if (p.state === 'dead') p.hp = Math.round(p.maxHp * 0.4);
       Object.assign(p, { x: px, y: 0, z: pz, vx: 0, vy: 0, vz: 0, yaw, visTarget: yaw, hitDone: false, combo: 0, airAtk: false, trapT: 0, pad: -1, shop: 0, shopIn: 0, down: 0, revT: 0 });
@@ -404,15 +437,15 @@ export class DungeonSim extends Sim {
       this.toIdle(p);
     });
 
-    // ennemis (plus nombreux à deux)
+    // ennemis (plus nombreux à plusieurs)
     const list = [];
     // le chef orc vient avec des orcs ; le colosse arrive seul (ses renforts viennent quand il enrage)
-    // (à deux, son escorte grandit : x COOP.escort + 1, au plus COOP.escortCap)
-    const escort = Math.min(4, n / BOSS_EVERY), escortN = np > 1 ? Math.min(COOP.escortCap, Math.ceil(escort * COOP.escort) + 1) : escort;
+    // (à plusieurs, son escorte grandit : x coop(escort) + 1 par joueur de plus, au plus coop(escortCap))
+    const escort = Math.min(4, n / BOSS_EVERY), escortN = np > 1 ? Math.min(coop(np, 'escortCap'), Math.ceil(escort * coop(np, 'escort')) + np - 1) : escort;
     if (boss) { list.push(bossId); if (bossId === 'boss') for (let k = 0; k < escortN; k++) list.push('grunt'); }
     else {
       let count = Math.min(5, 1 + Math.floor(n / 2));
-      if (np > 1) count = Math.min(COOP.cap, Math.ceil(count * COOP.count));
+      if (np > 1) count = Math.min(coop(np, 'cap'), Math.ceil(count * coop(np, 'count')));
       for (let k = 0; k < count; k++) {
         const u = r.next();
         // à partir de la 2e salle, environ un ennemi sur cinq est un archer
@@ -445,7 +478,7 @@ export class DungeonSim extends Sim {
     this.ais = this.f.map((e, i) => (i < np ? null : new AI(this, i, FOES[e.foe].lv, (aseed + i * 104729) >>> 0)));
 
     g.phase = 'intro'; g.t = 0;
-    g.exitOpen = false; g.chest = 0; g.pick0 = g.pick1 = -1;
+    g.exitOpen = false; g.chest = 0; this.resetPicks();
     g.slow = 1; g.slowT = 0; g.hitstop = 0;
     this.emit('room', n);
     this.emit('announce', boss ? FOES[bossId].name.toUpperCase() + ' !' : `SALLE ${n}`, boss ? 'ko' : '', 1.3);
@@ -939,7 +972,7 @@ export class DungeonSim extends Sim {
   rollOffer() {
     const g = this.g, r = this.rng, odds = boonOdds(Math.max(1, g.room));
     // une bénédiction unique que tous les héros ont déjà n'est plus proposée
-    const owned = (id) => BOONS[id].unique && this.heroes.every((p) => p.boons.split(',').includes(id));
+    const owned = (id) => BOONS[id].unique && this.heroes.every((p) => p.gone || p.boons.split(',').includes(id));
     const out = ['potion'];
     for (let k = 1; k < 3; k++) {
       const u = r.next(), tier = u < odds.legend ? 2 : u < odds.legend + odds.rare ? 1 : 0;
@@ -1022,14 +1055,14 @@ export class DungeonSim extends Sim {
   }
 
   // ---------------- une image ----------------
-  // in0, in1 : entrées des héros 0 et 1 ({ mx, mz, blk, press }) ; les ennemis sont joués par leurs IA
-  step(in0 = NEUTRAL, in1 = NEUTRAL) {
+  // ins : entrée de chaque héros, dans l'ordre ({ mx, mz, blk, press }) ; les ennemis sont joués par leurs IA
+  step(...ins) {
     const g = this.g, f = this.f, np = g.np;
     if (g.phase === 'menu' || g.phase === 'end') return;
     g.frame++;
     if (g.phase === 'reward') {
       // le temps est suspendu pendant que chacun choisit sa bénédiction
-      [in0, in1].forEach((src, h) => { if (this.mustPick(h)) { const c = readPick(src); if (c >= 0) this.choose(h, c); } });
+      for (let h = 0; h < np; h++) if (this.mustPick(h)) { const c = readPick(ins[h] ?? NEUTRAL); if (c >= 0) this.choose(h, c); }
       if (!this.heroes.some((p, h) => this.mustPick(h))) { g.phase = 'clear'; g.t = 0; }
       return;
     }
@@ -1049,10 +1082,10 @@ export class DungeonSim extends Sim {
     };
     // attaques spéciales des boss ; pendant l'une d'elles, le boss n'écoute plus son IA
     if (ph === 'fight') for (let i = np; i < f.length; i++) if (f[i].sp !== undefined) this.bossThink(f[i], adt);
-    const srcs = f.map((e, i) => (i < np ? hin(i ? in1 : in0, e) : (ph === 'fight' && e.state !== 'dead' && !e.sp && this.ais[i] ? this.ais[i].update(adt) : NEUTRAL)));
+    const srcs = f.map((e, i) => (i < np ? hin(ins[i] ?? NEUTRAL, e) : (ph === 'fight' && e.state !== 'dead' && !e.sp && this.ais[i] ? this.ais[i].update(adt) : NEUTRAL)));
     for (let p = 0; p < f.length; p++) {
       const src = srcs[p], inp = this.inp[p];
-      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk;
+      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk; inp.aim = src.aim | 0;
       for (let k = 0; k < ACTS.length; k++) if (src.press & PRESS[ACTS[k]]) inp[ACTS[k]] = 0.18;
       for (const a of ACTS) inp[a] = Math.max(0, inp[a] - dt);
     }
@@ -1104,7 +1137,7 @@ export class DungeonSim extends Sim {
         if (g.chest === 1 && g.t > 0.4 && this.heroes.some((p) => p.state !== 'dead' && hypot(p.x - g.chestX, p.z - g.chestZ) < 1.0)) {
           g.chest = 2;
           g.phase = 'reward';
-          g.pick0 = g.pick1 = -1;
+          this.resetPicks();
           this.rollOffer();
           this.emit('sfx', 'coin');
           this.emit('reward');

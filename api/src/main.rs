@@ -9,7 +9,7 @@ mod defis;
 mod securite;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -303,14 +303,38 @@ async fn partie(State(e): State<Etat>, h: HeaderMap, corps: Bytes) -> Rep<serde_
     Ok(Json(json!({ "profil": profil_de(&e.db, j).await?, "nouveaux": nouveaux })))
 }
 
-async fn classement(State(e): State<Etat>) -> Rep<serde_json::Value> {
-    let c = sqlx::query_as::<_, Profil>(&format!(
-        "{PROFIL} WHERE parties > 0 ORDER BY record DESC, ennemis DESC, id LIMIT $1"
-    ))
-    .bind(CLASSEMENT)
-    .fetch_all(&e.db)
-    .await?;
-    Ok(Json(json!({ "classement": c })))
+/// Ordre d'un classement : `salle` (meilleure salle atteinte, par défaut) ou `ennemis` (ennemis tués au total).
+/// Égalités : l'autre critère, puis le plus ancien compte.
+fn ordre_classement(par: Option<&str>) -> (&'static str, &'static str) {
+    match par {
+        Some("ennemis") => ("ennemis", "ennemis DESC, record DESC, id"),
+        _ => ("salle", "record DESC, ennemis DESC, id"),
+    }
+}
+
+/// Classement des joueurs ayant fini au moins un donjon (`?par=salle|ennemis`) : les CLASSEMENT premiers,
+/// le nombre de classés et, avec une session valide, le rang du joueur (même hors des premiers).
+async fn classement(State(e): State<Etat>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Rep<serde_json::Value> {
+    let (par, ordre) = ordre_classement(q.get("par").map(String::as_str));
+    let c = sqlx::query_as::<_, Profil>(&format!("{PROFIL} WHERE parties > 0 ORDER BY {ordre} LIMIT $1"))
+        .bind(CLASSEMENT)
+        .fetch_all(&e.db)
+        .await?;
+    let total = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM joueurs WHERE parties > 0").fetch_one(&e.db).await?;
+    let mut moi = serde_json::Value::Null;
+    if let Ok(j) = joueur(&e.db, &h).await {
+        let rang = sqlx::query_scalar::<_, i64>(&format!(
+            "SELECT rang FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY {ordre}) AS rang FROM joueurs WHERE parties > 0) c WHERE id = $1"
+        ))
+        .bind(j)
+        .fetch_optional(&e.db)
+        .await?;
+        if let Some(rang) = rang {
+            let p = sqlx::query_as::<_, Profil>(&format!("{PROFIL} WHERE id = $1")).bind(j).fetch_one(&e.db).await?;
+            moi = json!({ "rang": rang, "profil": p });
+        }
+    }
+    Ok(Json(json!({ "par": par, "classement": c, "total": total, "moi": moi })))
 }
 
 async fn inconnu() -> Erreur {
@@ -372,4 +396,18 @@ async fn main() {
         })
         .await
         .expect("serveur");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordre_classement;
+
+    #[test]
+    fn ordre_du_classement() {
+        assert_eq!(ordre_classement(None).0, "salle");
+        assert_eq!(ordre_classement(Some("salle")).1, "record DESC, ennemis DESC, id");
+        assert_eq!(ordre_classement(Some("ennemis")).1, "ennemis DESC, record DESC, id");
+        // valeur inconnue (ou tentative d'injection) : ordre par défaut, jamais la valeur reçue
+        assert_eq!(ordre_classement(Some("id; DROP TABLE joueurs")).0, "salle");
+    }
 }

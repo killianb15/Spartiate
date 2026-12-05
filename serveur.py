@@ -1,5 +1,6 @@
 """Serveur de Spartiate Arènes : sert les fichiers du jeu et relaie les parties
-en ligne (réseau local) entre l'hôte et l'invité via WebSocket.
+en ligne (réseau local) entre l'hôte et ses invités via WebSocket (2 joueurs dans l'arène, jusqu'à 4
+dans les salons du donjon).
 Aucune dépendance pour jouer : seulement la bibliothèque standard de Python.
 Comptes des joueurs (/api/...) : facultatifs, relayés vers l'API Rust (api/, docker-compose.yml),
 seule à parler à la base PostgreSQL. Sans elle, le jeu marche comme avant (comptes indisponibles)."""
@@ -36,8 +37,14 @@ RATE_BURST = 480        # rafale maximale tolérée (capacité du seau)
 RATE_ABUSE = 20         # au-delà de RATE_ABUSE x RATE_LIMIT messages ignorés en 1 s : connexion fermée
 conns = 0
 
-rooms = {}          # code -> {'host': Conn, 'guest': Conn | None, 'hall': dict | None}
+rooms = {}          # code -> {'seats': [Conn | None] (place 0 : l'hôte), 'hall': dict | None, 'locked': bool}
 # 'hall' : salon ouvert depuis la salle d'armes du donjon, visible de tous (list) tant qu'il reste une place
+# et que l'hôte ne l'a pas fermé aux nouveaux venus ('hide' : l'équipe a quitté la salle d'armes)
+# Dans une partie, chaque message est relayé à tous les autres (ou à la place 'to' : nombre ou liste),
+# avec la place de l'expéditeur ('fr') ajoutée par le serveur.
+SEATS = 2           # places d'une partie créée depuis le menu (arène ou donjon à deux)
+HALL_SEATS = 4      # places d'un salon de la salle d'armes (donjon jusqu'à 4)
+CONTROL = {'create', 'open', 'list', 'close', 'join', 'hide', 'show'}
 MAX_LIST = 30       # salons renvoyés par 'list'
 HALL_KEYS = {'kind': 16, 'wpn': 16}   # ce que l'hôte montre de lui (héros, arme) : longueur max
 MAX_BODY = 4096     # corps d'une requête /api (JSON)
@@ -45,6 +52,7 @@ MAX_BODY = 4096     # corps d'une requête /api (JSON)
 API = urlsplit(os.environ.get('SPARTIATE_API', 'http://127.0.0.1:8124'))
 API_ROUTES = {('GET', '/api/profil'), ('GET', '/api/classement'), ('GET', '/api/defis'), ('POST', '/api/inscription'),
               ('POST', '/api/connexion'), ('POST', '/api/deconnexion'), ('POST', '/api/partie')}
+CLASSEMENT_PAR = {'salle', 'ennemis'}   # ordres du classement (api/src/main.rs : ordre_classement)
 API_DOWN = 'Comptes indisponibles : le service des comptes ne répond pas (docker compose up -d).'
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{20,100}$')
 # derrière un proxy de confiance (nginx du VPS) : l'adresse du joueur est dans X-Real-IP, mais seulement
@@ -100,7 +108,7 @@ class Conn:
         self.wfile = handler.wfile
         self.wlock = threading.Lock()
         self.room = None
-        self.is_host = False
+        self.seat = -1
         self.tokens = float(RATE_BURST)
         self.last = time.monotonic()
         self.drop_start = self.last
@@ -172,33 +180,30 @@ class Conn:
                 return buf.decode('utf-8', 'replace')
 
 
-def peer_of(c):
-    with lock:
-        r = rooms.get(c.room)
-        if not r:
-            return None
-        return r['guest'] if c.is_host else r['host']
+def members(r, but=None):
+    return [m for m in r['seats'] if m is not None and m is not but]
 
 
 def leave(c):
-    other = None
+    """c quitte sa partie : l'hôte parti, la partie est fermée (bye à tous) ; un invité parti, les autres
+    reçoivent bye avec sa place."""
+    others, seat = [], c.seat
     with lock:
         r = rooms.get(c.room)
-        if r:
-            if c.is_host:
+        if r and 0 <= seat < len(r['seats']) and r['seats'][seat] is c:
+            others = members(r, c)
+            if seat == 0:
                 del rooms[c.room]
-                other = r['guest']
-                if other:
-                    other.room = None
-            elif r['guest'] is c:
-                r['guest'] = None
-                other = r['host']
-        c.room = None
-    if other:
-        other.send_json(t='bye')
+                for o in others:
+                    o.room, o.seat = None, -1
+            else:
+                r['seats'][seat] = None
+        c.room, c.seat = None, -1
+    for o in others:
+        o.send_json(t='bye', fr=seat)
 
 
-def create(c, hall=None):
+def create(c, hall=None, seats=SEATS):
     leave(c)
     with lock:
         if len(rooms) >= MAX_ROOMS:
@@ -207,10 +212,33 @@ def create(c, hall=None):
         code = ''.join(random.choice(LETTERS) for _ in range(4))
         while code in rooms:
             code = ''.join(random.choice(LETTERS) for _ in range(4))
-        rooms[code] = {'host': c, 'guest': None, 'hall': hall}
-        c.room, c.is_host = code, True
-    c.send_json(t='created', code=code, hall=hall is not None, urls=public_urls())
+        rooms[code] = {'seats': [c] + [None] * (seats - 1), 'hall': hall, 'locked': False}
+        c.room, c.seat = code, 0
+    c.send_json(t='created', code=code, hall=hall is not None, seats=seats, urls=public_urls())
     print(f'  Partie créée : {code}', flush=True)
+
+
+def relay(c, m):
+    """Message de jeu d'un joueur : à tous les autres de sa partie, ou aux places de m['to']."""
+    with lock:
+        r = rooms.get(c.room)
+        if not r:
+            return False
+        to = m.get('to')
+        if isinstance(to, int) and not isinstance(to, bool):
+            to = [to]
+        if isinstance(to, list):
+            dest = [r['seats'][k] for k in to if isinstance(k, int) and 0 <= k < len(r['seats'])]
+            dest = [d for d in dest if d is not None and d is not c]
+        else:
+            dest = members(r, c)
+    if not dest:
+        return False
+    m['fr'] = c.seat
+    data = json.dumps(m)
+    for d in dest:
+        d.send(data)
+    return True
 
 
 def api_call(method, path, body=None, token='', ip=''):
@@ -256,8 +284,8 @@ def hall_of(m):
 
 def list_halls(c):
     with lock:
-        out = [{'code': code, **r['hall']} for code, r in rooms.items()
-               if r['hall'] is not None and r['guest'] is None and r['host'] is not c][:MAX_LIST]
+        out = [{'code': code, **r['hall'], 'n': len(members(r))} for code, r in rooms.items()
+               if r['hall'] is not None and not r['locked'] and None in r['seats'] and r['seats'][0] is not c][:MAX_LIST]
     c.send_json(t='rooms', rooms=out)
 
 
@@ -267,18 +295,32 @@ def join(c, code):
         r = rooms.get(code)
         if not r:
             err = 'Aucune partie avec ce code.'
-        elif r['guest']:
+        elif r['locked']:
+            err = 'Cette partie a déjà commencé.'
+        elif None not in r['seats']:
             err = 'Cette partie est déjà complète.'
         else:
             err = None
-            r['guest'] = c
-            c.room, c.is_host = code, False
+            seat = r['seats'].index(None)
+            r['seats'][seat] = c
+            c.room, c.seat = code, seat
+            others = members(r, c)
+            present = [k for k, m in enumerate(r['seats']) if m is not None]
     if err:
         c.send_json(t='error', msg=err)
         return
-    c.send_json(t='joined', code=code)
-    r['host'].send_json(t='peer')
+    c.send_json(t='joined', code=code, seat=seat, seats=present)
+    for o in others:
+        o.send_json(t='peer', fr=seat)
     print(f'  Un joueur a rejoint la partie {code}', flush=True)
+
+
+def lock_hall(c, locked):
+    """L'hôte ferme (ou rouvre) son salon aux nouveaux venus, sans renvoyer ceux qui sont là."""
+    with lock:
+        r = rooms.get(c.room)
+        if r and c.seat == 0:
+            r['locked'] = locked
 
 
 def hidden(path):
@@ -359,6 +401,10 @@ class Handler(SimpleHTTPRequestHandler):
             body = self.rfile.read(n)
         auth = self.headers.get('Authorization', '')
         token = auth[7:].strip() if auth.startswith('Bearer ') else ''
+        # seul paramètre relayé : l'ordre du classement (valeur connue, jamais le texte reçu tel quel)
+        par = re.search(r'(?:^|&)par=([a-z]+)', urlsplit(self.path).query)
+        if path == '/api/classement' and par and par.group(1) in CLASSEMENT_PAR:
+            path += '?par=' + par.group(1)
         st, obj = api_call(method, path, body, token if TOKEN_RE.match(token) else '', self.client_ip())
         self.reply(st, obj)
 
@@ -384,23 +430,26 @@ class Handler(SimpleHTTPRequestHandler):
                     break              # abus massif : on coupe
                 if not ok:
                     continue           # débit dépassé : message ignoré
-                other = peer_of(c)
-                if other:
-                    other.send(msg)       # partie en cours : on relaie tel quel
-                    continue
                 try:
                     m = json.loads(msg)
                 except ValueError:
                     continue
-                if m.get('t') == 'create':
+                if not isinstance(m, dict):
+                    continue
+                t = m.get('t')
+                if t not in CONTROL:
+                    relay(c, m)           # partie en cours : à tous les autres, avec la place de l'expéditeur
+                elif t == 'create':
                     create(c)
-                elif m.get('t') == 'open':
-                    create(c, hall_of(m))
-                elif m.get('t') == 'list':
+                elif t == 'open':
+                    create(c, hall_of(m), HALL_SEATS)
+                elif t in ('hide', 'show'):
+                    lock_hall(c, t == 'hide')
+                elif t == 'list':
                     list_halls(c)
-                elif m.get('t') == 'close':
+                elif t == 'close':
                     leave(c)
-                elif m.get('t') == 'join':
+                elif t == 'join':
                     join(c, str(m.get('code', '')).strip().upper())
         except OSError:
             pass

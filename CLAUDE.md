@@ -1,13 +1,13 @@
 # Spartiate — notes pour Claude
 
 Jeu de combat 3D dans le navigateur (Three.js 0.160 par CDN, modules ES, sans build) + mode Donjon
-rogue-like, jouable seul, à deux sur un clavier ou en ligne (rollback). Tout le code, les commentaires,
+rogue-like, jouable seul, à deux sur un clavier ou en ligne (rollback ; arène à 2, donjon jusqu'à 4). Tout le code, les commentaires,
 les textes du jeu et les échanges avec l'utilisateur sont **en français**.
 
 ## Lancer / tester
 - Jeu : `python serveur.py` (port 8123) → http://localhost:8123 ; `?dungeon` lance le donjon directement,
   `&debug` expose `window.spartiate.sim` / `.views` dans la console. Ouvrir index.html en fichier ne marche pas.
-- Tests : `node --test tests/*.test.js` (tous doivent passer ; ~90 tests ; `node --test tests/` échoue ici). `tests/test_server.py` pour le serveur.
+- Tests : `node --test tests/*.test.js` (tous doivent passer ; ~130 tests ; `node --test tests/` échoue ici). `tests/test_server.py` pour le serveur.
 - Après une modif de `game.js`, l'utilisateur doit faire **Ctrl+F5** (cache).
 - Test dans un vrai navigateur (pas de Chrome/Edge connecté ici) : Chromium de Playwright présent dans
   `%LOCALAPPDATA%\ms-playwright\chromium-1217\chrome-win64\chrome.exe`, piloté par `tools/browser-test.mjs`
@@ -20,7 +20,10 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
 ## Comptes joueurs (api/, Rust)
 - `api/` : axum + sqlx (PostgreSQL), migrations dans `api/migrations/` (jamais modifier une migration
   passée : en ajouter une, ex. amis/guildes). Routes : sante (interne), inscription, connexion,
-  deconnexion, profil, partie (fin de donjon), classement. Argon2id, jetons (empreinte SHA-256 en base),
+  deconnexion, profil, partie (fin de donjon), classement (`?par=salle` : meilleure salle, ou `ennemis` : ennemis
+  tués au total ; `ordre_classement` ne met jamais la valeur reçue dans le SQL ; renvoie les 10 premiers, `total`
+  et, avec une session, `moi` = rang du joueur même hors du top ; serveur.py ne relaie que `par` ∈ `CLASSEMENT_PAR`).
+  Menu : `accountTop(par)`, `topHTML` (onglets, médailles, ligne « toi »). Argon2id, jetons (empreinte SHA-256 en base),
   freins par adresse (`FREIN_CONNEXION/INSCRIPTION`, adresse = `X-Real-IP` posé par serveur.py).
 - `docker-compose.yml` : **tout en conteneurs** : `jeu` (Dockerfile à la racine, python:alpine, utilisateur `jeu`,
   `.dockerignore` en liste blanche : serveur.py, index.html, *.js, assets), publié sur `SPARTIATE_PORT` (8123, ouvert
@@ -67,6 +70,22 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   Les entrées passent par `step(entrée0, entrée1)` (y compris les choix de bénédiction) pour le rollback.
 - Toute nouvelle règle de jeu va dans la sim (sinon désynchronisation en ligne) et se teste dans `tests/`.
 
+## Entrées : souris, manettes, visée libre
+- Entrée de la sim : `{ mx, mz, blk, press, aim }`. `aim` = 0 (visée automatique) ou `aimOf(yaw)` (1 à `AIM_N` = 256,
+  `aimYaw` pour revenir à l'angle) ; rollback.js l'emballe dans le 3e nombre (`<< 6`) et la prédiction la prolonge.
+  Sim : avec `aim` et une arme à distance (`f.arch`), le héros fait face à la visée, tire toujours (pas de coup d'arc
+  au contact), la flèche part dans cette direction ; la hauteur du tir suit l'ennemi du cône (`aimFoe`, `AIM_CONE`).
+  Les armes de corps à corps ignorent `aim`. Tests : `tests/visee.test.js`.
+- game.js : souris (`mouse`, `mouseHero()` = premier héros local, `mouseAimOf` : rayon caméra → plan à hauteur de tir) :
+  réglage « Visée » (`aimMode` 'libre' / 'auto' = mode d'origine, localStorage `spartiate-visee`, boutons `#aimBtn` du menu
+  et `#pauseAimBtn` ; en 'auto' ni souris ni stick droit ne visent, `aim` reste 0) ;
+  la visée s'active en bougeant la souris en jeu (curseur en croix, `reticle` au sol pour l'arc/le sceptre) et s'arrête
+  à une attaque au clavier ou à la manette ; clic gauche = attaque, clic droit = bloquer.
+  Manettes (`padsPoll` à chaque image, `PAD_PRESS`, `padState` par héros lu par `localInput`) : stick gauche/croix bouger,
+  stick droit viser, A saut, B roulade, X/RT attaque, Y briser, RB parer, LB/LT bloquer, Start pause. À deux sur une
+  machine : 1 manette = J2, 2 manettes = J1 et J2. Menus (`padUi`, `padStep` : navigation spatiale, classe `.padfocus`),
+  coffre : gauche/droite + A. Scénario navigateur : `browser-test.mjs visee` (manette simulée par `navigator.getGamepads`).
+
 ## Donjon : points clés
 - **Salle d'armes** (`startHub`, phase `'hub'`, salle 0) : on change de héros en marchant sur des
   dalles (`HUB_PADS`, `hubPads`) devant les statues (mur x = -R). Les choix sont retenus dans
@@ -80,12 +99,28 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   le héros local en boutique (`camAng = 0`, donc les flèches suivent l'écran), bulle `#talk`, panneau
   `#shop`, carrousel d'armes sur le comptoir, réactions du marchand déduites de l'état (pas d'événements).
 - **Salons** (game.js, `lobby*`, `hallStart`, panneau `#lobby` d'index.html) : seul dans la salle d'armes, on
-  ouvre son salon (`{t:'open', kind, wpn}` : listé par serveur.py, `rooms[code]['hall']`) ou on rejoint
-  celui d'un autre (liste `{t:'list'}` redemandée toutes les 2 s en temps réel, ou code). Quand l'invité
-  envoie `hello` (héros + arme), l'hôte relance la salle d'armes en ligne à deux (`start`, même graine).
-  Équipier parti (`bye`) : chacun repart seul dans sa salle d'armes (l'hôte garde son salon) ; quitter
-  pour le menu en donjon = quitter le salon ; franchir la porte seul ferme le salon. Testé par
-  `tests/test_server.py` et `node tools/lobby-test.mjs <dossier>` (deux contextes Chromium).
+  ouvre son salon (`{t:'open', kind, wpn}` : listé par serveur.py, `rooms[code]['hall']`, **4 places**
+  `HALL_SEATS` ; une partie créée du menu en a 2, `SEATS`) ou on rejoint celui d'un autre (liste `{t:'list'}`
+  redemandée toutes les 2 s en temps réel, avec le nombre de joueurs `n`, ou code). Quand un invité envoie
+  `hello` (héros + arme), l'hôte relance la salle d'armes en ligne avec tous (`start` : `seats, ks, ws, us, ns`,
+  une entrée par héros, même graine) ; en ligne, le panneau (`#lobby.live`, en bas à droite) montre code et places.
+  L'équipe passe la porte : l'hôte envoie `hide` (salon ni listé ni joignable ; `show` au retour dans la salle
+  d'armes) ; un `hello` arrivé trop tard reçoit `full`. Départ (`bye`, place `fr`) : hôte parti = chacun repart
+  seul ; invité parti dans la salle d'armes = `hallStart` avec ceux qui restent ; en pleine salle = l'hôte
+  applique `sim.leave(i)` (héros `gone`, invisible, plus attendu) et envoie `drop` (son état + nouvelle époque
+  du rollback) ; plus que soi : seul dans sa salle d'armes (l'hôte garde son salon). Quitter pour le menu en
+  donjon = quitter le salon ; franchir la porte seul ferme le salon. Testé par `tests/test_server.py`,
+  `node tools/lobby-test.mjs <dossier>` (deux contextes Chromium) et `node tools/quatre-test.mjs <dossier>`
+  (quatre contextes : à 4, départ dans la salle d'armes, départ en pleine salle).
+- **En ligne à N joueurs** : serveur.py relaie chaque message de jeu à tous les autres de la partie, ou aux
+  places de `to` (nombre ou liste), en ajoutant la place de l'expéditeur `fr` (les messages `create/open/list/
+  close/join/hide/show` sont pour lui). game.js : `net.seat` (place), `net.peers` (place -> héros, nom…),
+  `net.links` (une liaison WebRTC par autre joueur, la plus petite place propose ; signalisation `rtc` avec `to`),
+  `net.seats` (place de chaque héros de la sim), `net.me` (notre héros), `netGame` (paquets du rollback : en
+  direct, sinon un seul message par le serveur). rollback.js : `new Rollback(sim, { me, n, gone, epoch })`,
+  paquets `ri` avec expéditeur `p`, époque `e`, acquittements `a` par joueur ; l'hôte compare son empreinte à
+  chaque invité et resynchronise celui qui diffère (`rs` avec `dst`) ; `drop(j)`. `DungeonSim.step(...entrées)`.
+  Tests : `tests/quatre.test.js`.
 - **Réanimation** (à deux, `REVIVE` dans dungeon.js) : un héros qui tombe alors que son équipier est debout reste
   `state 'dead'` avec `down = 1` (les ennemis l'ignorent comme un mort ; anim 'crouch'). `reviveTick` (phase fight) :
   un équipier en état 'block' à moins de `R` remplit `revT` ; à `time` s, `getUp` (40 % PV) ; la jauge redescend sinon.
@@ -98,11 +133,14 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   armor, leech, staMul, guardMul (`guardOf` dans sim.js), runMul, phoenix (`rebirth`), thorns (`thornsHit`),
   berserk (`FURY`) ; branchés dans `DungeonSim.damage` / `trapHit`. Écran du coffre : classe `r0/r1/r2` des boutons.
   Tests : `tests/boons.test.js` ; scénario navigateur `benedictions`.
-- **Équilibrage à deux** (`COOP` dans dungeon.js, `coop(np, clé)`) : objectif « aussi dur qu'en solo » par joueur
-  (dégâts reçus par héros et durée des salles). Salles normales : ×2 ennemis (max 10), PV ×1,3, dégâts ×1,25 ;
-  boss : PV ×2,2, dégâts ×2, attaques spéciales ×0,6 d'attente ; escorte du chef orc ×1,5 + 1 (max 6). Réglé et
-  vérifié avec `node tools/equilibrage.mjs 16 2,3,5,8,10,15,20 tank [clé=valeur…]` (héros joués par l'IA, héros
-  increvables avec `tank`, affiche les rapports à deux / seul ; objectif 1 et 1). Tests : `tests/coop.test.js`.
+- **Équilibrage à plusieurs** (`COOP` dans dungeon.js, `coop(np, clé)`) : objectif « aussi dur qu'en solo » par joueur
+  (dégâts reçus par héros et durée des salles). À deux : salles normales ×2 ennemis (max 10), PV ×1,3, dégâts ×1,25 ;
+  boss : PV ×2,2, dégâts ×2, attaques spéciales ×0,6 d'attente ; escorte du chef orc ×1,5 + 1 (max 6). Chaque joueur
+  de plus : +1 × ennemis (max +2), `hpMore`/`powMore`/`bossHpMore`/`bossPowMore`, attente des spéciales plus
+  courte (au moins `bossCdMin`). Réglé et vérifié avec `node tools/equilibrage.mjs 16 2,3,5,8,10,15,20 tank
+  [joueurs=3] [clé=valeur…]` (héros joués par l'IA, héros increvables avec `tank`, affiche les rapports à n / seul ;
+  objectif 1 et 1 ; à 10 graines, 2, 3 et 4 joueurs donnent ≈ 0,83 / 0,81 / 0,89 en dégâts). Tests : `tests/coop.test.js`,
+  `tests/quatre.test.js`. HUD : héros 3 et 4 en petites barres (`.mini`, classes `np3`/`np4` de `#hud`) ; couleurs `HERO_COL`.
 - **Héros** (`HEROES` dans dungeon.js, avec un talent) : soldier (Gladiateur), human (Mirmillon), orc,
   archer (Archère), knight (Chevalier), zombie, robot (Automate). `equip(p, kind, wpn)` applique stats + talent.
 - **Armes** (`WEAPONS` dans sim.js, `wpnOf(f)`) : sword, spear, tower, axe, hammer, staff (sceptre de feu),
@@ -169,6 +207,15 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
 - Piste restante : murs générés des biomes très détaillés (basalt-wall ≈ 3000 triangles, ruin-wall-broken
   ≈ 2600, contre une centaine pour un mur Kenney) : la forge dépasse 180 000 triangles. À simplifier dans
   tools/blender/biomes.py.
+
+## Petites animations de l'affichage (game.js, déduites de l'état : rien à défaire en ligne)
+- `FighterView.motion` : ressort d'écrasement/étirement (`sq`, échelle du modèle autour des pieds) au saut et à
+  l'atterrissage (+ poussière `DUST`), inclinaison dans la course (`lean`), poussière de pas ; ennemi vaincu du
+  donjon (camp 1) : étendu 1,4 s puis s'enfonce dans le sol (`sink`) et disparaît dans une fumée.
+- Traînée de l'arme (`Trail`, `bladeOf` : pointe et milieu de la lame) pendant les coups (`this.sw` = poids de
+  `swingPose`), en temps de jeu (figée pendant les arrêts sur image), rougeoyante pour les ennemis.
+- HUD : `hpBar(n, pct)` (barre qui tremble quand elle baisse, pulsation à PV bas) ; `#vignette` (rouge pulsé quand
+  le héros de ce joueur est en danger, `vignetteSync`).
 
 ## Affichage des armes (game.js)
 - `heldWeapon(key, s, back)` : arme dans la main droite (repère du bras, direction `SWORD_DIR`).

@@ -1,12 +1,12 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
-import { Sim, DT, PRESS, NEUTRAL, quant, ATK, BRK, ROLL, STA, SHOT, FIRE, CAST, WEAPONS, defaultWeapon, windupOf } from './sim.js';
+import { Sim, DT, PRESS, NEUTRAL, quant, aimOf, ATK, BRK, ROLL, STA, SHOT, FIRE, CAST, WEAPONS, defaultWeapon, windupOf } from './sim.js';
 const AR = 'assets/archer/';
 import { AI } from './ai.js';
 import { Rollback } from './rollback.js';
 import { Link } from './net.js';
-import { DungeonSim, BOONS, RARITY, REVIVE, HEROES, FOES, BOSS, ROOM_R, ROOM_T, TILE, PLAT_H, TRAP, trapUp, trapPhase, pickInput, padStand, PAD_R, MERCHANT, WEAPON_IDS, HERO_IDS, FIRST_HERO, shopInput, biomeOf } from './dungeon.js';
+import { DungeonSim, BOONS, RARITY, REVIVE, HEROES, FOES, BOSS, ROOM_R, ROOM_T, TILE, PLAT_H, TRAP, trapUp, trapPhase, pickInput, padStand, PAD_R, MERCHANT, WEAPON_IDS, HERO_IDS, FIRST_HERO, shopInput, biomeOf, MAX_PLAYERS } from './dungeon.js';
 
 // =====================================================================
 //  Utilitaires
@@ -27,7 +27,13 @@ const q2 = new THREE.Quaternion();
 // En ligne : les deux navigateurs font tourner la même simulation (sim.js) et s'échangent
 // leurs touches ; rollback.js corrige les prédictions. Voir net.js pour le transport.
 // hall : salon ouvert depuis la salle d'armes (listé sur le serveur) ; halls : salons des autres, à rejoindre
-const net = { ws: null, link: null, role: null, me: 0, live: false, code: '', urls: [], peer: false, peerKind: null, peerWpn: null, peerName: '', peerUnlocked: [], hall: false, halls: [] };
+// seat : notre place dans la partie du serveur (0 = hôte) ; peers : place -> { kind, wpn, name, unlocked } des autres ;
+// links : place -> liaison directe (net.js) ; seats : place de chaque héros de la simulation en cours (me = notre héros) ;
+// gone : héros dont le joueur est parti ; epoch : session du rollback (change quand l'hôte renvoie son état)
+const NET0 = () => ({ ws: null, links: {}, role: null, seat: -1, me: 0, peer: false, peers: {}, seats: [], gone: [], epoch: 0, hall: false, halls: [] });
+const net = { ...NET0(), live: false, code: '', urls: [] };
+// premier autre joueur (arène en ligne : l'adversaire)
+const firstPeer = () => Object.entries(net.peers).sort((a, b) => a[0] - b[0])[0]?.[1] ?? null;
 
 // =====================================================================
 //  Modèles
@@ -1045,6 +1051,68 @@ const starGeo = new THREE.OctahedronGeometry(0.075);
 const starMat = new THREE.MeshBasicMaterial({ color: 0xffe14a, toneMapped: false });
 keep(ringFoot, starGeo, starMat);
 
+// ---------- Traînée de l'arme pendant un coup (affichage seulement) ----------
+// Ruban entre la pointe et le milieu de la lame, sur les dernières positions (TRAIL_N échantillons de moins de
+// TRAIL_LIFE s de temps de jeu : figée pendant les arrêts sur image, ralentie au ralenti). Mélange additif : la
+// couleur qui tend vers le noir s'efface.
+const TRAIL_N = 12, TRAIL_LIFE = 0.13;
+const trailMat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending,
+  depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+const trailIdx = [];
+for (let i = 0; i < TRAIL_N - 1; i++) { const a = i * 2; trailIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+keep(trailMat);
+class Trail {
+  constructor(color) {
+    this.col = new THREE.Color(color);
+    this.geo = new THREE.BufferGeometry();
+    this.pos = new Float32Array(TRAIL_N * 6);
+    this.cols = new Float32Array(TRAIL_N * 6);
+    this.geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+    this.geo.setAttribute('color', new THREE.BufferAttribute(this.cols, 3));
+    this.geo.setIndex(trailIdx);
+    this.mesh = new THREE.Mesh(this.geo, trailMat);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.mesh.renderOrder = 5;
+    scene.add(this.mesh);
+    this.pts = [];      // { tx, ty, tz, bx, by, bz, t }
+  }
+  // on : le coup est en cours (sinon la traînée s'éteint seule) ; tip, base : positions dans le monde
+  update(on, tip, base, T, w) {
+    if (on) this.pts.unshift({ tx: tip.x, ty: tip.y, tz: tip.z, bx: base.x, by: base.y, bz: base.z, t: T, w });
+    while (this.pts.length && (this.pts.length > TRAIL_N || T - this.pts[this.pts.length - 1].t > TRAIL_LIFE)) this.pts.pop();
+    const n = this.pts.length;
+    this.mesh.visible = n >= 2;
+    if (n < 2) return;
+    for (let i = 0; i < TRAIL_N; i++) {
+      const p = this.pts[Math.min(i, n - 1)], k = i < n ? Math.max(0, 1 - (T - p.t) / TRAIL_LIFE) * (1 - i / n) * p.w : 0;
+      this.pos.set([p.tx, p.ty, p.tz, p.bx, p.by, p.bz], i * 6);
+      const r = this.col.r * k, g = this.col.g * k, b = this.col.b * k;
+      this.cols.set([r, g, b, r * 0.15, g * 0.15, b * 0.15], i * 6);   // vive à la pointe, presque rien au milieu de la lame
+    }
+    this.geo.attributes.position.needsUpdate = true;
+    this.geo.attributes.color.needsUpdate = true;
+  }
+  dispose() { scene.remove(this.mesh); this.geo.dispose(); }
+}
+// pointe et milieu de l'arme dans son propre repère (d'après ses maillages)
+function bladeOf(obj) {
+  const box = new THREE.Box3(), b = new THREE.Box3(), inv = new THREE.Matrix4(), m = new THREE.Matrix4();
+  obj.updateWorldMatrix(true, true);
+  inv.copy(obj.matrixWorld).invert();
+  obj.traverse((o) => {
+    if (!o.isMesh) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    b.copy(o.geometry.boundingBox).applyMatrix4(m.multiplyMatrices(inv, o.matrixWorld));
+    box.union(b);
+  });
+  if (box.isEmpty()) return null;
+  const cx = (box.min.x + box.max.x) / 2, cz = (box.min.z + box.max.z) / 2;
+  return { tip: new THREE.Vector3(cx, box.max.y, cz), mid: new THREE.Vector3(cx, box.min.y + (box.max.y - box.min.y) * 0.5, cz) };
+}
+const DUST = [0xb9ab92, 0x9c8f7a, 0xd6cbb4];
+const vTip = new THREE.Vector3(), vBase = new THREE.Vector3();
+
 // Vue d'un combattant : modèle 3D, animations et effets visuels. Tout ce qui touche au
 // gameplay est dans sim.js ; ici on ne fait que LIRE l'état de la simulation (sf).
 // Armes tenues en main : épée (ou lance) dans la main droite, bouclier (ou arc) dans la gauche.
@@ -1173,10 +1241,19 @@ class FighterView {
     this.px = this.py = this.pz = 0;       // position à l'image de simulation précédente (interpolation)
     this.rx = this.ry = this.rz = 0;       // position affichée
     this.snapPos = true;
+    // petites animations de l'affichage : écrasement/étirement (ressort sq), inclinaison dans la course,
+    // pas dans la poussière, ennemi vaincu qui s'enfonce dans le sol (deadT)
+    this.baseS = this.model.scale.x;
+    this.sq = 0; this.sqV = 0; this.lean = 0; this.spd = 0; this.stepT = 0; this.air = false; this.lx = null; this.lz = 0; this.ly = 0; this.deadT = 0;
+    if (this.sword) {
+      this.blade = bladeOf(this.sword);
+      if (this.blade) this.trail = new Trail(idx ? 0xd8ecff : 0xfff1c8);
+    }
   }
   // retire la vue et libère ce qui lui est propre (matériaux clonés, squelette, barre de vie, anneau)
   dispose() {
     scene.remove(this.root, this.ring);
+    this.trail?.dispose();
     this.mixer.stopAllAction();
     this.mixer.uncacheRoot(this.model);
     disposeTree(this.root); disposeTree(this.ring);
@@ -1240,6 +1317,8 @@ class FighterView {
     this.vyaw = sf.yaw;
     this.stars.visible = false;
     this.snapPos = true;
+    this.sq = this.sqV = this.lean = 0; this.lx = null; this.deadT = 0;
+    if (this.trail) this.trail.pts.length = 0;
     this.play('idle', { fade: 0 });
     this.mixer.update(rand(0, 1));
   }
@@ -1323,6 +1402,7 @@ class FighterView {
   // arme dans l'axe du coup (voir swingPose)
   swing(sf) {
     const w = swingPose(sf, this.wpn);
+    this.sw = w;
     this.sword.quaternion.copy(this.swordQ);
     this.sword.position.copy(this.swordP);
     if (w <= 0.001) return;
@@ -1346,6 +1426,51 @@ class FighterView {
     this.sword.position.lerp(v1, w);
   }
 
+  // mouvement vu à l'écran : écrasement à l'atterrissage, étirement au saut, inclinaison et poussière en
+  // courant, ennemi vaincu qui s'enfonce dans le sol (tout est déduit de l'état : rien à défaire en ligne)
+  motion(sf, dt, st) {
+    const gy = sim.groundY(sf), h = this.ry - gy;
+    if (this.lx === null) { this.lx = this.rx; this.lz = this.rz; this.ly = this.ry; this.air = h > 0.05; }
+    if (dt > 0) {
+      const v = Math.hypot(this.rx - this.lx, this.rz - this.lz) / dt, vy = (this.ry - this.ly) / dt;
+      this.spd += (Math.min(v, 12) - this.spd) * Math.min(1, dt * 10);
+      const air = h > 0.05;
+      if (air && !this.air && vy > 1) this.sq = -0.13;                       // départ du saut : étiré
+      if (!air && this.air && st !== 'dead') {                              // retombée : écrasé + poussière
+        this.sq = 0.2;
+        emit(this.rx, gy + 0.05, this.rz, 7, { color: DUST, speed: 1.8, up: 0.6, size: 0.07, life: 0.45, grav: 2, drag: 4, spread: 0.15 });
+      }
+      this.air = air;
+      // ressort amorti vers 0
+      this.sqV += (-this.sq * 260 - this.sqV * 15) * dt;
+      this.sq += this.sqV * dt;
+      // pas dans la poussière
+      const runs = !air && st !== 'roll' && st !== 'dead' && !sf.down && this.spd > 2.2;
+      if (runs) {
+        this.stepT += dt * this.spd;
+        if (this.stepT > 1.3) {
+          this.stepT = 0;
+          emit(this.rx, gy + 0.04, this.rz, 2, { color: DUST, speed: 0.6, up: 0.5, size: 0.055, life: 0.4, grav: 1.5, drag: 3, spread: 0.1 });
+        }
+      }
+    }
+    this.lx = this.rx; this.lz = this.rz; this.ly = this.ry;
+    const want = st === 'dead' || sf.down || st === 'roll' ? 0 : Math.min(1, this.spd / 6) * 0.13;
+    this.lean += (want - this.lean) * Math.min(1, dt * 8);
+    const k = clamp(this.sq, -0.3, 0.3);
+    this.model.scale.set(this.baseS * (1 + k * 0.5), this.baseS * (1 - k), this.baseS * (1 + k * 0.5));
+    // ennemi vaincu (donjon) : il reste étendu un instant, puis s'enfonce dans le sol et disparaît dans une fumée
+    this.sink = 0;
+    if (st === 'dead' && sim instanceof DungeonSim && sf.team === 1) {
+      const was = this.deadT;
+      this.deadT += dt;
+      const t = this.deadT - 1.4;
+      if (t > 0) this.sink = Math.min(1, t / 0.9) ** 2 * 0.9;
+      if (was <= 1.4 && this.deadT > 1.4) emit(this.rx, gy + 0.3, this.rz, 10 * (sf.size ?? 1), { color: [0x6a5f70, 0x8a8090, 0x3e3844], speed: 1, up: 1.4, size: 0.12 * (sf.size ?? 1), life: 0.9, grav: -0.6, drag: 2, spread: 0.3 * (sf.size ?? 1) });
+      this.root.visible = t < 0.9;
+    } else if (this.deadT) { this.deadT = 0; this.root.visible = true; }
+  }
+
   pose(sf, dt, T) {
     const st = sf.state;
     const wantB = (st === 'block' || st === 'parry') ? 1 : 0;
@@ -1358,8 +1483,9 @@ class FighterView {
     this.model.rotation.z = st === 'stun' ? Math.sin(T * 7) * 0.1 : 0;
     // à terre (à deux) : penché en avant, à quatre pattes, en attendant d'être relevé
     this.downK += ((sf.down ? 1 : 0) - this.downK) * Math.min(1, dt * 8);
-    this.model.rotation.x = this.downK * (0.95 + 0.04 * Math.sin(T * 3));
-    this.model.position.y = -0.65 - this.downK * 0.12;
+    this.motion(sf, dt, st);
+    this.model.rotation.x = this.downK * (0.95 + 0.04 * Math.sin(T * 3)) + this.lean;
+    this.model.position.y = -0.65 - this.downK * 0.12 - this.sink;
     this.revive(sf);
     if (st === 'roll') {
       const k = Math.min(1, sf.stateT / (ROLL.dur * 0.85));
@@ -1373,6 +1499,12 @@ class FighterView {
     this.shield.quaternion.copy(q1.invert().multiply(q2));
     if (this.glove) { this.armR.getWorldQuaternion(q1); this.glove.quaternion.copy(q1.invert().multiply(q2)); }
     if (this.sword) this.swing(sf);
+    if (this.trail) {
+      this.tt = (this.tt ?? 0) + dt;
+      const on = this.sw > 0.35 && st !== 'dead' && this.root.visible && dt > 0;
+      if (on) { this.sword.updateWorldMatrix(true, false); vTip.copy(this.blade.tip).applyMatrix4(this.sword.matrixWorld); vBase.copy(this.blade.mid).applyMatrix4(this.sword.matrixWorld); }
+      this.trail.update(on, vTip, vBase, this.tt, Math.min(1, (this.sw - 0.35) / 0.4));
+    }
 
     this.flash = Math.max(0, this.flash - dt * 4);
     for (const m of this.mats) {
@@ -1595,9 +1727,9 @@ function syncArrows(alpha) {
 //  Entrées
 // =====================================================================
 // Touches maintenues et touches pressées depuis la dernière image de simulation
-const held = [{}, {}];
-const pending = [0, 0];   // bits PRESS
-const tapped = [new Set(), new Set()];   // touches tenues enfoncées depuis la dernière image (une tape brève compte, même à faible fps)
+const held = [{}, {}, {}, {}];   // par héros (jusqu'à 4 en ligne)
+const pending = [0, 0, 0, 0];   // bits PRESS
+const tapped = [new Set(), new Set(), new Set(), new Set()];   // touches tenues enfoncées depuis la dernière image (une tape brève compte, même à faible fps)
 
 // Chaque action a 2 emplacements de touche (null = vide). En solo et en ligne,
 // les deux jeux de touches contrôlent le même personnage.
@@ -1677,10 +1809,14 @@ function controlsHTML(mode, compact) {
       `<b>Attaquer</b> ${one('atk')} · <b>Bloquer</b> ${one('blk')} (maintenir) · <b>Parer</b> ${one('par')} · <b>Briser la garde</b> ${one('brk')}`,
     ];
     if (!compact) rows.push(`<span>(ou ${['atk', 'blk', 'par', 'brk', 'roll'].map((act) => kb(key1(a, act))).join(' ')} de la main gauche)</span>`);
+    rows.push(aimMode === 'libre' ? `<b>Souris</b> viser (arc, sceptre : le tir part vers la souris) · clic gauche attaquer · clic droit bloquer`
+      : `<b>Souris</b> clic gauche attaquer · clic droit bloquer · visée automatique sur l'ennemi le plus proche`);
+    if (!compact) rows.push(`<b>Manette</b> stick gauche bouger · ${aimMode === 'libre' ? 'stick droit viser · ' : ''}<kbd>A</kbd> sauter · <kbd>X</kbd>/<kbd>RT</kbd> attaquer · <kbd>B</kbd> roulade · <kbd>Y</kbd> briser · <kbd>RB</kbd> parer · <kbd>LB</kbd>/<kbd>LT</kbd> bloquer · <kbd>Start</kbd> pause`);
     return rows.map((r) => `<div class="row">${r}</div>`).join('');
   }
   const p = (s, n) => `<b style="color:${n ? '#a8d4ff' : '#ffb3a8'}">J${n + 1}</b> ${['u', 'l', 'd', 'r'].map((act) => kb(key1(s, act))).join('')} saut ${kb(key1(s, 'jump'))} · att. ${kb(key1(s, 'atk'))} · bloc ${kb(key1(s, 'blk'))} · parer ${kb(key1(s, 'par'))} · briser ${kb(key1(s, 'brk'))} · roulade ${kb(key1(s, 'roll'))}`;
-  return `<div class="row">${p(a, 0)}</div><div class="row">${p(b, 1)}</div>`;
+  return `<div class="row">${p(a, 0)}</div><div class="row">${p(b, 1)}</div>`
+    + (compact ? '' : `<div class="row"><span>Souris pour J1 (viser, clic gauche attaquer, clic droit bloquer) · une manette joue J2, deux manettes J1 et J2</span></div>`);
 }
 
 addEventListener('keydown', (e) => {
@@ -1699,7 +1835,10 @@ addEventListener('keydown', (e) => {
   if (e.repeat) return;
   down.add(e.code);
   const b = bindings.get(e.code);
-  if (b && !game.paused) for (const [pl, act] of b) { if (act in PRESS) pending[pl] |= PRESS[act]; else tapped[pl].add(act); }
+  if (b && !game.paused) for (const [pl, act] of b) {
+    if (act in PRESS) pending[pl] |= PRESS[act]; else tapped[pl].add(act);
+    if (act === 'atk' && pl === mouseHero()) setMouseAim(false);    // attaque au clavier : visée automatique
+  }
 });
 addEventListener('keyup', (e) => down.delete(e.code));
 // F2 : panneau de débogage du donjon (hors ligne)
@@ -1722,14 +1861,193 @@ function localInput(pl) {
   tapped[pl].clear();
   const rx = Math.cos(camAng), rz = -Math.sin(camAng);   // droite de l'écran
   const fx = -Math.sin(camAng), fz = -Math.cos(camAng);  // vers le fond de l'écran
-  const hh = (h.r ? 1 : 0) - (h.l ? 1 : 0), v = (h.u ? 1 : 0) - (h.d ? 1 : 0);
+  const pad = padState[pl] ?? padState[0];
+  const hh = (h.r ? 1 : 0) - (h.l ? 1 : 0) + pad.x, v = (h.u ? 1 : 0) - (h.d ? 1 : 0) - pad.y;
   let mx = rx * hh + fx * v, mz = rz * hh + fz * v;
   const n = Math.hypot(mx, mz);
   if (n > 1) { mx /= n; mz /= n; }
   const press = pending[pl];
   pending[pl] = 0;
-  return { mx: quant(mx), mz: quant(mz), blk: !!h.blk, press };
+  // visée libre : stick droit de la manette, sinon la souris (joueur de la souris seulement)
+  let aim = 0;
+  if (!freeAim()) aim = 0;
+  else if (Math.hypot(pad.ax, pad.ay) > 0.4) aim = aimOf(Math.atan2(rx * pad.ax - fx * pad.ay, rz * pad.ax - fz * pad.ay));
+  else if (pl === mouseHero() && mouse.aim) aim = mouseAimOf(pl);
+  return { mx: quant(mx), mz: quant(mz), blk: !!h.blk || pad.blk || (pl === mouseHero() && mouse.blk), press, aim };
 }
+
+// =====================================================================
+//  Souris : viser (armes à distance : la flèche part là où pointe la souris), clic gauche = attaquer,
+//  clic droit = bloquer. La visée à la souris s'active quand on bouge la souris en jeu, et s'arrête
+//  quand on attaque au clavier ou à la manette (retour au verrouillage automatique sur l'ennemi).
+// =====================================================================
+const mouse = { x: 0, y: 0, aim: false, blk: false };
+// réglage « Visée » (menu et pause) : 'libre' = souris / stick droit, 'auto' = visée automatique sur l'ennemi le plus
+// proche (le mode d'origine ; les clics attaquent et bloquent quand même)
+let aimMode = 'libre';
+try { if (localStorage.getItem('spartiate-visee') === 'auto') aimMode = 'auto'; } catch (e) { /* stockage indisponible */ }
+const freeAim = () => aimMode === 'libre';
+const AIM_LABEL = { libre: 'Visée : souris / stick', auto: 'Visée : automatique' };
+function setAimMode(m) {
+  aimMode = m;
+  try { localStorage.setItem('spartiate-visee', m); } catch (e) { /* ignoré */ }
+  if (m === 'auto') setMouseAim(false);
+  for (const id of ['aimBtn', 'pauseAimBtn']) $(id).textContent = AIM_LABEL[m];
+  if (match) $('help').innerHTML = controlsHTML(match.mode, true);
+  refreshMenu();
+}
+const aimRay = new THREE.Raycaster(), aimNdc = new THREE.Vector2(), aimPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), aimPt = new THREE.Vector3();
+// héros des joueurs de cette machine (arène comprise) ; le premier a la souris
+function inputHeroes() {
+  if (sim instanceof DungeonSim) return localHeroes();
+  if (match?.mode === 'online') return [net.me ?? 0];
+  return match?.mode === 'duo' ? [0, 1] : [0];
+}
+function mouseHero() { return inputHeroes()[0] ?? 0; }
+const playing = () => !game.loading && !game.paused && !['menu', 'loading'].includes(game.phase) && $('reward').classList.contains('hidden');
+function setMouseAim(on) {
+  if (mouse.aim === on) return;
+  mouse.aim = on;
+  renderer.domElement.style.cursor = on ? 'crosshair' : '';
+}
+// point visé : sous la souris, à hauteur de tir du héros pl (on vise le corps des ennemis)
+function mouseTarget(pl) {
+  const f = sim.f[pl];
+  if (!f) return null;
+  aimNdc.set(mouse.x / innerWidth * 2 - 1, -(mouse.y / innerHeight) * 2 + 1);
+  aimRay.setFromCamera(aimNdc, camera);
+  aimPlane.constant = -(f.y + 1);
+  return aimRay.ray.intersectPlane(aimPlane, aimPt);
+}
+function mouseAimOf(pl) {
+  const f = sim.f[pl], p = mouseTarget(pl);
+  if (!p || Math.hypot(p.x - f.x, p.z - f.z) < 0.2) return 0;
+  return aimOf(Math.atan2(p.x - f.x, p.z - f.z));
+}
+{
+  const cv = renderer.domElement;
+  cv.addEventListener('pointermove', (e) => {
+    mouse.x = e.clientX; mouse.y = e.clientY;
+    if (playing() && freeAim() && (Math.abs(e.movementX) + Math.abs(e.movementY) > 2)) setMouseAim(true);
+  });
+  cv.addEventListener('pointerdown', (e) => {
+    mouse.x = e.clientX; mouse.y = e.clientY;
+    if (!playing() || (dbg.open && dbg.tp)) return;
+    const pl = mouseHero();
+    if (e.button === 0) { if (freeAim()) setMouseAim(true); pending[pl] |= PRESS.atk; }
+    else if (e.button === 2) mouse.blk = true;
+  });
+  addEventListener('pointerup', (e) => { if (e.button === 2) mouse.blk = false; });
+  addEventListener('blur', () => { mouse.blk = false; });
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+// réticule au sol sous le point visé (armes à distance), hors de world : jamais libéré
+const reticle = new THREE.Group();
+{
+  const mat = new THREE.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.26, 0.34, 32), mat);
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), mat);
+  for (const m of [ring, dot]) { m.rotation.x = -Math.PI / 2; m.renderOrder = 10; reticle.add(m); }
+  reticle.visible = false;
+  scene.add(reticle);
+}
+function reticleSync(t) {
+  const pl = mouseHero(), f = sim.f[pl];
+  const on = mouse.aim && playing() && !!f && f.arch && f.state !== 'dead' && !(padState[pl].ax || padState[pl].ay);
+  reticle.visible = on;
+  if (!on) return;
+  const p = mouseTarget(pl);
+  if (!p) { reticle.visible = false; return; }
+  reticle.position.set(p.x, f.y + 0.04, p.z);
+  reticle.children[0].scale.setScalar(1 + 0.08 * Math.sin(t * 6));
+}
+
+// =====================================================================
+//  Manettes (Gamepad API, disposition « standard ») : stick gauche ou croix = bouger, stick droit = viser,
+//  A saut, B roulade, X / RT attaque, Y briser la garde, RB parer, LB / LT bloquer, Start pause.
+//  Seul ou en ligne : toutes les manettes jouent le héros local. À deux sur une machine : une seule manette
+//  joue le J2 (le J1 garde clavier et souris), deux manettes jouent J1 et J2.
+//  Dans les menus : croix ou stick pour se déplacer entre les boutons, A pour valider, B pour revenir.
+// =====================================================================
+const PAD_PRESS = { 0: 'jump', 1: 'roll', 2: 'atk', 3: 'brk', 5: 'par', 7: 'atk' };
+const PAD_DEAD = 0.25;
+const padState = [0, 1, 2, 3].map(() => ({ x: 0, y: 0, ax: 0, ay: 0, blk: false }));
+const padPrev = new Map();    // index de la manette -> boutons de l'image précédente
+let padNavT = 0;
+const dz = (v) => (Math.abs(v) < PAD_DEAD ? 0 : (v - Math.sign(v) * PAD_DEAD) / (1 - PAD_DEAD));
+function padsPoll(dt) {
+  for (const st of padState) { st.x = st.y = st.ax = st.ay = 0; st.blk = false; }
+  const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter((g) => g && g.connected) : [];
+  if (!pads.length) return;
+  const heroes = inputHeroes();
+  padNavT -= dt;
+  pads.forEach((g, k) => {
+    const b = g.buttons.map((x) => x.pressed || x.value > 0.5), prev = padPrev.get(g.index) ?? [];
+    padPrev.set(g.index, b);
+    const hit = (n) => b[n] && !prev[n];
+    const pl = heroes.length > 1 ? (pads.length === 1 ? heroes[1] : heroes[k]) : heroes[0];
+    if (hit(9)) { if (game.paused || playing() || game.phase === 'hub') togglePause(); return; }
+    const lx = dz(g.axes[0] ?? 0) + (b[15] ? 1 : 0) - (b[14] ? 1 : 0), ly = dz(g.axes[1] ?? 0) + (b[13] ? 1 : 0) - (b[12] ? 1 : 0);
+    if (padUi(g, k, b, hit, lx, ly, pl)) return;
+    if (pl === undefined || !playing()) return;
+    const st = padState[pl];
+    st.x = Math.max(-1, Math.min(1, lx)); st.y = Math.max(-1, Math.min(1, ly));
+    st.ax = dz(g.axes[2] ?? 0); st.ay = dz(g.axes[3] ?? 0);
+    st.blk = b[4] || b[6];
+    for (const n in PAD_PRESS) if (hit(+n)) {
+      pending[pl] |= PRESS[PAD_PRESS[n]];
+      if (pl === mouseHero()) setMouseAim(false);
+    }
+  });
+}
+// boutons de l'écran affiché par-dessus le jeu (ou null : on joue)
+function padScreen() {
+  for (const id of ['keysOv', 'pause', 'result']) if (!$(id).classList.contains('hidden')) return $(id);
+  if (game.phase === 'menu' && !$('menu').classList.contains('hidden')) return $('menu');
+  return null;
+}
+const padSel = [0, 0, 0, 0];   // bénédiction surlignée de chaque héros
+function padUi(g, k, b, hit, lx, ly, pl) {
+  const dir = hit(12) || hit(13) || hit(14) || hit(15) || (padNavT <= 0 && Math.hypot(lx, ly) > 0.6);
+  // coffre : gauche / droite pour choisir, A pour prendre
+  if (!$('reward').classList.contains('hidden')) {
+    if (pl === undefined || !(sim instanceof DungeonSim) || !sim.mustPick(pl)) return true;
+    if (dir && Math.abs(lx) > 0.5) { padNavT = 0.25; padSel[pl] = (padSel[pl] + (lx > 0 ? 1 : 2)) % 3; rewardUi = ''; }
+    if (hit(0)) pickBoon(pl, padSel[pl]);
+    const btns = $('reward').querySelectorAll('button');
+    btns.forEach((x, i) => x.classList.toggle('padfocus', i === padSel[pl]));
+    return true;
+  }
+  const scr = padScreen();
+  if (!scr) return false;
+  const all = [...scr.querySelectorAll('button, input, select')].filter((x) => !x.disabled && x.offsetParent !== null && !x.closest('.hidden'));
+  if (!all.length) return true;
+  let cur = all.find((x) => x.classList.contains('padfocus'));
+  if (!cur) cur = scr.querySelector('#go, #resumeBtn, #againBtn:not(.hidden), #kDone') ?? all[0];
+  if (dir && Math.hypot(lx, ly) > 0.5) { padNavT = 0.22; cur = padStep(all, cur, lx, ly) ?? cur; }
+  all.forEach((x) => x.classList.toggle('padfocus', x === cur));
+  if (dir) cur.scrollIntoView({ block: 'nearest' });
+  if (hit(0)) { if (cur instanceof HTMLInputElement) cur.focus(); else cur.click(); }
+  if (hit(1) && game.paused) togglePause();
+  return true;
+}
+// bouton le plus proche dans la direction (lx, ly) (écran : y vers le bas)
+function padStep(all, cur, lx, ly) {
+  const c = (x) => { const r = x.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const [cx, cy] = c(cur), n = Math.hypot(lx, ly), ux = lx / n, uy = ly / n;
+  let best = null, bs = 1e9;
+  for (const x of all) {
+    if (x === cur) continue;
+    const [px, py] = c(x), dx = px - cx, dy = py - cy, along = dx * ux + dy * uy;
+    if (along < 4) continue;
+    const score = along + 2.5 * Math.abs(dx * uy - dy * ux);
+    if (score < bs) { bs = score; best = x; }
+  }
+  // rien dans cette direction (boutons en ligne) : suivant (bas, droite) ou précédent (haut, gauche)
+  if (!best) best = all[(all.indexOf(cur) + (ux + uy > 0 ? 1 : all.length - 1)) % all.length];
+  return best;
+}
+addEventListener('gamepadconnected', (e) => console.info('Manette connectée :', e.gamepad.id));
 
 // =====================================================================
 //  Déroulement du match
@@ -1768,7 +2086,7 @@ function makeFighters(p1 = cfg.p1, p2 = cfg.p2) {
 // aperçu du menu : en ligne, on montre le personnage choisi par l'adversaire
 function menuFighters() {
   if (sim instanceof DungeonSim) return;
-  const peer = cfg.mode === 'online' && net.peerKind;
+  const peer = cfg.mode === 'online' && firstPeer()?.kind;
   if (!peer) makeFighters();
   else if (net.role === 'guest') makeFighters(peer, cfg.p1);
   else makeFighters(cfg.p1, peer);
@@ -1806,6 +2124,7 @@ function playEvents(evs) {
 function startMatch(m = { mode: cfg.mode, p1: cfg.p1, p2: cfg.p2, arena: cfg.arena }) {
   match = m;
   net.live = m.mode === 'online';
+  if (net.live) Object.assign(net, { seats: [0, 1], me: net.seat === 0 ? 0 : 1, gone: [], epoch: 0 });   // arène : à deux
   ac();
   game.paused = false;
   ['menu', 'result', 'pause', 'reward'].forEach((id) => $(id).classList.add('hidden'));
@@ -1820,18 +2139,18 @@ function startMatch(m = { mode: cfg.mode, p1: cfg.p1, p2: cfg.p2, arena: cfg.are
   makeFighters(m.p1, m.p2);
   ai = m.mode === 'solo' ? new AI(sim, 1, +cfg.diff, seed ^ 0x9e3779b9) : null;
   ai0 = DEMO && !net.live ? new AI(sim, 0, 2, seed ^ 0x85ebca6b) : null;
-  const tag = (i, other) => ` (${i === net.me ? myName() || 'Toi' : net.peerName || other})`;
+  const tag = (i, other) => ` (${i === net.me ? myName() || 'Toi' : firstPeer()?.name || other})`;
   const tags = { solo: [` (${myName() || 'Toi'})`, ' (IA)'], duo: [' (J1)', ' (J2)'], online: [tag(0, 'Hôte'), tag(1, 'Invité')] }[m.mode];
   $('n1').textContent = CHARS[m.p1] + tags[0];
   $('n2').textContent = CHARS[m.p2] + tags[1];
   $('fade').classList.remove('on');
-  pending[0] = pending[1] = 0;
+  pending.fill(0);
   sim.startMatch();
   playEvents(sim.ev);
   sim.ev.length = 0;
   rb = net.live ? new Rollback(sim, {
     me: net.me,
-    send: (msg, reliable) => (net.link ? net.link.send(msg, reliable) : netSend(msg)),
+    send: netGame,
     onDesync: (d) => console.warn('Désynchronisation détectée à l\'image', d.frame, d.me === 0 ? '(resynchronisation envoyée)' : ''),
   }) : null;
   acc = 0;
@@ -1906,7 +2225,7 @@ function simTick() {
     const dt = sim.effectiveDt();
     i0 = ai0 ? ai0.update(dt) : localInput(0);
     i1 = ai ? ai.update(dt) : (match?.mode === 'duo' ? localInput(1) : NEUTRAL);
-  } else if (ph !== 'menu') { pending[0] = pending[1] = 0; }
+  } else if (ph !== 'menu') { pending.fill(0); }
   sim.step(i0, i1);
   playEvents(sim.ev);
   sim.ev.length = 0;
@@ -1917,14 +2236,13 @@ function simTick() {
 //  HUD
 // =====================================================================
 function updateHud() {
+  vignetteSync();
   if (game.phase === 'menu' || !F.length) return;
   if (sim instanceof DungeonSim) { dungeonHud(); return; }
   sim.f.forEach((f, i) => {
     const n = i + 1;
     const hp = Math.max(0, f.hp);
-    setW('h' + n, hp);
-    setCls('h' + n, 'low', hp < 30);
-    setW('t' + n, hp);
+    hpBar(n, hp);
     setW('g' + n, Math.max(0, f.guard));
     setCls('g' + n, 'low', f.guard < 30);
     setW('s' + n, Math.max(0, f.sta));
@@ -2004,6 +2322,7 @@ function frame(now) {
   const rdt = Math.min(0.05, raw);
   last = now;
   if (game.phase === 'loading') return;
+  padsPoll(rdt);
   adaptResolution(raw);
   if (!game.paused || net.live) step(rdt);
   renderer.render(scene, camera);
@@ -2039,6 +2358,7 @@ function step(rdt) {
   syncArrows(alpha);
   F.forEach((f, i) => sim.f[i] && f.render(sim.f[i], animDt, clockT, alpha));
   for (const u of updaters) u(rdt, clockT);
+  reticleSync(clockT);
   updateParticles(rdt);
   updateRings(rdt);
   flashV = Math.max(0, flashV - rdt * 3);
@@ -2053,7 +2373,8 @@ let uiFade = false, uiNet = '';
 function syncUi() {
   const fade = sim instanceof DungeonSim ? game.phase === 'exit' : game.phase === 'ko' && sim.g.flagFade;
   if (fade !== uiFade) { uiFade = fade; $('fade').classList.toggle('on', fade); }
-  const txt = rb ? `${net.link?.state === 'rtc' ? 'direct' : 'relais'} · ↺ ${rb.stats.rollbacks}` : '';
+  const links = Object.values(net.links), direct = links.filter((l) => l.state === 'rtc').length;
+  const txt = rb ? `${!links.length || direct === links.length ? (direct ? 'direct' : 'relais') : `direct ${direct}/${links.length}`} · ↺ ${rb.stats.rollbacks}` : '';
   if (txt !== uiNet) { uiNet = txt; $('netStat').textContent = txt; }
 }
 
@@ -2063,10 +2384,10 @@ function syncUi() {
 //  événements : en ligne, le rollback peut revenir en arrière, l'image se recale seule.
 // =====================================================================
 const dng = { room: -1, gateOpen: false, chest: 0, gate: null, spawnChest: null, openChest: null, traps: [] };
-const pickReq = [-1, -1];            // bénédiction choisie à l'écran, envoyée comme entrée
+const pickReq = [-1, -1, -1, -1];    // bénédiction choisie à l'écran (par héros), envoyée comme entrée
 const DNG_REC = 'spartiate-donjon-record';
 const ISO = Math.PI / 4;             // caméra en diagonale au-dessus de la salle (vue isométrique)
-const HERO_COL = [0xff5a4a, 0x4aa3ff];
+const HERO_COL = [0xff5a4a, 0x4aa3ff, 0x52d46a, 0xc77dff];   // rouge, bleu, vert, violet (noms du HUD : .p1 à .p4)
 function dungeonRecord() { try { return +localStorage.getItem(DNG_REC) || 0; } catch (e) { return 0; } }
 const clipOf = (key, name) => THREE.AnimationClip.findByName(G[key].animations, name);
 function playOnce(mixer, key, name) {
@@ -2412,10 +2733,10 @@ function buildDungeonRoom(room, n) {
   });
 
   // une lanterne par héros
-  const lanterns = [0, 1].map(() => { const l = new THREE.PointLight(0xffc890, (3 + 6 * k) * B.lantern, 10, 1.4); world.add(l); return l; });
+  const lanterns = Array.from({ length: Math.max(2, sim.g?.np ?? 2) }, () => { const l = new THREE.PointLight(0xffc890, (3 + 6 * k) * B.lantern, 10, 1.4); world.add(l); return l; });
   updaters.push(() => {
     lanterns.forEach((l, i) => {
-      const v = F[i], on = sim instanceof DungeonSim && i < sim.g.np && v;
+      const v = F[i], on = sim instanceof DungeonSim && i < sim.g.np && v && !sim.f[i].gone;
       l.visible = !!on;
       if (on) l.position.set(v.rx, v.ry + 2.6, v.rz);
     });
@@ -2577,8 +2898,8 @@ const SHOP_LINES = {
   bow: 'Un arc, pour frapper de loin. Malin, ça.',
 };
 const SHOP_SHORT = { sword: 'Glaive', spear: 'Lance', tower: 'Pavois', axe: 'Hache', hammer: 'Marteau', staff: 'Sceptre', tome: 'Grimoire', gloves: 'Gants', bow: 'Arc' };
-const shopReq = [-1, -1];            // arme choisie à l'écran (clic, touches 1 à 9), envoyée comme entrée
-const shopUi = { key: '', say: '', sayT: 0, last: [{ shop: 0, wpn: '' }, { shop: 0, wpn: '' }] };
+const shopReq = [-1, -1, -1, -1];    // arme choisie à l'écran (clic, touches 1 à 9), envoyée comme entrée
+const shopUi = { key: '', say: '', sayT: 0, last: [0, 1, 2, 3].map(() => ({ shop: 0, wpn: '' })) };
 // héros joué sur cette machine qui est dans la boutique (-1 sinon) : la caméra se place derrière lui
 function localShopper() {
   if (!(sim instanceof DungeonSim) || sim.g.phase !== 'hub') return -1;
@@ -2720,7 +3041,7 @@ function shopSync() {
   } else talk.classList.add('hidden');
 
   const h = hub ? localShopper() : -1;
-  for (const k of [0, 1]) if (k !== h) shopReq[k] = -1;
+  for (let k = 0; k < shopReq.length; k++) if (k !== h) shopReq[k] = -1;
   $('help').classList.toggle('shopping', h >= 0);
   if (h < 0) { shopUi.key = ''; $('shop').classList.add('hidden'); return; }
   const p = sim.f[h], sel = p.shop - 1;
@@ -2773,6 +3094,7 @@ function makeView(i) {
     v.ring.material.color.set(np > 1 ? HERO_COL[i] : 0xffd34a);
   } else {
     v.setSize(e.size);
+    v.trail?.col.set(0xff8a5a);                 // coups ennemis : traînée rougeoyante
     v.ring.material.color.set(e.boss ? 0xff3020 : 0xb03a2a);
     if (!e.boss) v.addHpBar(0xe0452f);          // les boss ont leur grande barre en haut de l'écran
     // le colosse : un automate géant coulé dans le bronze
@@ -2816,6 +3138,7 @@ function dungeonRoom() {
   if (dng.room === 0 && sim.g.room === 1) {
     saveHeroes();
     if (!net.live && net.ws) netClose();   // on ne se rejoint que dans la salle d'armes
+    else if (net.live && net.role === 'host' && net.hall) netSend({ t: 'hide' });   // l'équipe est partie : plus de nouveaux venus
   }
   buildDungeonRoom(sim.room, sim.g.room);
   // entrée dans un nouveau biome : son nom s'affiche au-dessus de « SALLE n »
@@ -2837,6 +3160,7 @@ function dungeonSync() {
   const g = sim.g;
   if (dng.room !== g.room) dungeonRoom();
   else { heroViews(); if (F.length !== sim.f.length) extraViews(); }
+  for (let i = 0; i < g.np; i++) if (F[i]) F[i].root.visible = !sim.f[i].gone;   // joueur parti (en ligne)
   if (g.exitOpen && !dng.gateOpen) { dng.gateOpen = true; dng.gate?.open(); }
   if (g.chest >= 1 && !dng.chest) { dng.chest = 1; dng.spawnChest?.(); }
   if (g.chest === 2 && dng.chest === 1) { dng.chest = 2; dng.openChest?.(); }
@@ -2975,7 +3299,8 @@ function dungeonPreview() {
   dungeonViews();
 }
 
-// m : { mode: 'solo' | 'duo' | 'online', p1, p2, seed }
+// m : { mode: 'solo' | 'duo', p1, p2, w1, w2, seed } ; en ligne : { mode: 'online', seats, ks, ws, us, seed } (une
+// entrée par héros : place du joueur sur le serveur, personnage, arme, héros débloqués ; 2 à 4 joueurs)
 function startDungeon(m = { mode: cfg.mode === 'duo' ? 'duo' : 'solo', p1: cfg.p1, p2: cfg.p2, w1: cfg.w1, w2: cfg.w2 }) {
   match = { ...m, game: 'dungeon' };
   net.live = m.mode === 'online';
@@ -2983,10 +3308,13 @@ function startDungeon(m = { mode: cfg.mode === 'duo' ? 'duo' : 'solo', p1: cfg.p
   ac();
   game.paused = false;
   ['menu', 'result', 'pause', 'reward'].forEach((id) => $(id).classList.add('hidden'));
-  const np = m.mode === 'solo' ? 1 : 2;
-  $('hud').classList.remove('hidden');
+  const online = m.mode === 'online';
+  if (online) Object.assign(net, { seats: m.seats, me: m.seats.indexOf(net.seat), gone: [], epoch: 0 });
+  const np = online ? m.ks.length : m.mode === 'solo' ? 1 : 2;
+  $('hud').classList.remove('hidden', 'np3', 'np4');
   $('hud').classList.add('dng');
   $('hud').classList.toggle('solo', np === 1);
+  if (np > 2) $('hud').classList.add('np' + np);
   $('help').classList.remove('hidden');
   $('help').innerHTML = controlsHTML(m.mode, true);
   $('againBtn').textContent = 'Recommencer';
@@ -2994,25 +3322,36 @@ function startDungeon(m = { mode: cfg.mode === 'duo' ? 'duo' : 'solo', p1: cfg.p
   const seed = (m.seed ?? Math.random() * 4294967296) >>> 0;
   // héros débloqués : en ligne, ceux de chaque joueur ; à deux sur un clavier, ceux du compte connecté
   const mine = unlockedHeroes();
-  const unlocks = m.mode === 'online' ? [cleanUnlocked(m.u1), cleanUnlocked(m.u2)] : [mine, mine];
-  sim = new DungeonSim(seed, np > 1 ? [m.p1, m.p2] : [m.p1], [m.w1, m.w2], unlocks.slice(0, np));
+  if (online) sim = new DungeonSim(seed, m.ks, m.ws, m.us.map(cleanUnlocked));
+  else sim = new DungeonSim(seed, np > 1 ? [m.p1, m.p2] : [m.p1], [m.w1, m.w2], [mine, mine].slice(0, np));
   F.forEach((v) => v.dispose());
   F = [];
   ai = ai0 = null;
-  pending[0] = pending[1] = 0;
+  pending.fill(0);
   pickReq.fill(-1);
   rewardUi = '';
   for (const k in uiTxt) delete uiTxt[k];   // l'arène a pu réécrire ces textes
   sim.startHub();   // on commence dans la salle d'armes
   playEvents(sim.ev);
   sim.ev.length = 0;
-  rb = net.live ? new Rollback(sim, {
-    me: net.me,
-    send: (msg, reliable) => (net.link ? net.link.send(msg, reliable) : netSend(msg)),
-    onDesync: (d) => console.warn('Désynchronisation détectée à l\'image', d.frame),
-  }) : null;
+  rb = net.live ? dungeonRollback() : null;
+  if (online && net.role === 'host' && net.hall) netSend({ t: 'show' });   // de retour dans la salle d'armes : on peut nous rejoindre
   dungeonRoom();
   acc = 0;
+}
+
+// rollback du donjon en ligne (n joueurs ; gone : héros des joueurs partis)
+function dungeonRollback() {
+  return new Rollback(sim, {
+    me: net.me, n: sim.g.np, gone: net.gone, epoch: net.epoch,
+    send: netGame,
+    onDesync: (d) => console.warn('Désynchronisation détectée à l\'image', d.frame, 'avec le joueur', d.peer),
+  });
+}
+// nom affiché du héros i : pseudo (en ligne : celui de chaque joueur), sinon J1, J2…
+function heroName(i) {
+  if (net.live) return i === net.me ? myName() : net.peers[net.seats[i]]?.name ?? '';
+  return sim.g.np === 1 ? myName() : '';
 }
 
 function endDungeon() {
@@ -3060,9 +3399,10 @@ function rewardSync() {
     pickReq.fill(-1);
     return;
   }
-  for (const h of [0, 1]) if (!sim.mustPick(h)) pickReq[h] = -1;
+  for (let h = 0; h < pickReq.length; h++) if (!sim.mustPick(h)) pickReq[h] = -1;
   const offer = sim.offer;
-  const key = [g.room, ...offer, g.pick0, g.pick1, ...pickReq].join('|');
+  const picks = sim.heroes.map((p, h) => g['pick' + h] + (p.state === 'dead' ? 'x' : ''));
+  const key = [g.room, ...offer, ...picks, ...pickReq].join('|');
   if (key === rewardUi) return;
   if (!rewardUi) down.clear();
   rewardUi = key;
@@ -3077,7 +3417,8 @@ function rewardSync() {
   });
   const st = [];
   for (let h = 0; h < g.np; h++) {
-    const p = sim.f[h], pk = g['pick' + h], who = g.np > 1 ? `J${h + 1}` : 'Toi';
+    const p = sim.f[h], pk = g['pick' + h], who = g.np > 1 ? heroName(h) || `J${h + 1}` : 'Toi';
+    if (p.gone) continue;
     let s;
     if (p.state === 'dead') s = 'à terre';
     else if (pk >= 0) s = '✔ ' + BOONS[offer[pk]].name;
@@ -3093,7 +3434,31 @@ const uiTxt = {};
 function setTxt(id, v) { if (uiTxt[id] !== v) { uiTxt[id] = v; $(id).textContent = v; } }
 // largeur (en %) et classe d'un élément du HUD, écrites seulement quand elles changent (à chaque image sinon,
 // le navigateur recalcule les styles de la page pour rien)
-const uiW = {}, uiC = {};
+const uiW = {}, uiC = {}, uiHp = {};
+// barre de vie n (pct) : remplissage, traînée blanche, rouge quand bas, petit tremblement quand elle baisse
+function hpBar(n, pct, trail = true) {
+  const id = 'h' + n, was = uiHp[n];
+  uiHp[n] = pct;
+  setW(id, pct);
+  setCls(id, 'low', pct < 30);
+  if (trail) setW('t' + n, pct);
+  if (was !== undefined && pct < was - 0.5) {
+    const bar = $(id).parentElement;
+    bar.classList.remove('hit');
+    void bar.offsetWidth;            // relance l'animation
+    bar.classList.add('hit');
+  }
+}
+// vignettage : rouge et pulsé quand le héros de ce joueur est en danger
+function vignetteSync() {
+  let low = false;
+  if (sim instanceof DungeonSim && game.phase !== 'menu') {
+    const h = localHeroes()[0];
+    const p = h !== undefined ? sim.f[h] : null;
+    low = !!p && !p.gone && (p.down > 0 || (p.state !== 'dead' && p.hp < p.maxHp * 0.25));
+  } else if (game.phase !== 'menu' && match && match.mode !== 'duo' && sim.f[net.live ? net.me : 0]) low = sim.f[net.live ? net.me : 0].hp < 25;
+  setCls('vignette', 'low', low);
+}
 function setW(id, pct) { const v = Math.round(pct * 10) / 10; if (uiW[id] !== v) { uiW[id] = v; $(id).style.width = v + '%'; } }
 function setCls(id, cls, on) { const k = id + '.' + cls; if (uiC[k] !== on) { uiC[k] = on; $(id).classList.toggle(cls, on); } }
 function dungeonHud() {
@@ -3101,18 +3466,20 @@ function dungeonHud() {
   bossHud();
   sim.heroes.forEach((p, i) => {
     const n = i + 1, hp = Math.max(0, p.hp / p.maxHp * 100);
-    setW('h' + n, hp);
-    setCls('h' + n, 'low', hp < 30);
-    setW('t' + n, hp);
+    hpBar(n, hp, n <= 2);
+    const nm = heroName(i);
+    const who = nm ? `${nm} · ` : g.np > 1 ? `J${n} · ` : '';
+    if (n > 2) {      // 3e et 4e héros : petite barre sous celles des deux premiers
+      setTxt('n' + n, p.gone ? `${who}parti` : who + HEROES[p.kind].name + ' · ' + (p.state === 'dead' ? 'À TERRE' : `${Math.ceil(p.hp)} PV`));
+      return;
+    }
     setW('g' + n, Math.max(0, p.guard));
     setCls('g' + n, 'low', p.guard < 30);
     setW('s' + n, Math.max(0, p.sta));
     setCls('s' + n, 'low', p.sta < STA.tired);
     setCls('s' + n, 'fail', p.staFail > 0);
-    const nm = net.live ? (i === net.me ? myName() : net.peerName) : g.np === 1 ? myName() : '';
-    const who = nm ? `${nm} · ` : g.np > 1 ? `J${n} · ` : '';
     const what = g.room === 0 ? `${HEROES[p.kind].name} · ${WEAPONS[p.wpn].name}` : HEROES[p.kind].name;
-    setTxt('n' + n, who + what + ' · ' + (p.state === 'dead' ? 'À TERRE' : `${Math.ceil(p.hp)} / ${p.maxHp} PV`));
+    setTxt('n' + n, p.gone ? `${who}parti` : who + what + ' · ' + (p.state === 'dead' ? 'À TERRE' : `${Math.ceil(p.hp)} / ${p.maxHp} PV`));
   });
   setTxt('timer', g.room ? `SALLE ${g.room}` : "SALLE D'ARMES");
   if (g.room === 0) { setTxt('roundLbl', 'CHOISIS TON HÉROS, PRENDS TON ARME CHEZ LE MARCHAND, PUIS PASSE LA PORTE'); return; }
@@ -3140,10 +3507,11 @@ function dungeonCam(dt) {
   }
   camAng = ISO;   // fixe : les déplacements suivent l'écran
   const alive = sim.heroes.filter((h) => h.state !== 'dead');
-  const hs = alive.length ? alive : sim.heroes;
+  const hs = alive.length ? alive : sim.heroes.filter((h) => !h.gone);
   const mx = hs.reduce((a, h) => a + h.x, 0) / hs.length, mz = hs.reduce((a, h) => a + h.z, 0) / hs.length;
   const my = hs.reduce((a, h) => a + h.y, 0) / hs.length;
-  const sep = hs.length > 1 ? Math.hypot(hs[0].x - hs[1].x, hs[0].z - hs[1].z) : 0;
+  let sep = 0;
+  for (const a of hs) for (const b of hs) sep = Math.max(sep, Math.hypot(a.x - b.x, a.z - b.z));
   const close = game.phase === 'dead' || game.phase === 'end';
   const tx = clamp(mx, -2.5, 2.5), tz = clamp(mz, -2.5, 2.5);
   const far = Math.max(0, sep - 3);
@@ -3174,7 +3542,7 @@ function refreshMenu() {
   $('netSec').classList.toggle('hidden', !online);
   $('p2Sec').classList.toggle('hidden', online || dg);
   $('p1Sec').classList.toggle('hidden', dg);   // en donjon, on choisit dans la salle d'armes
-  const modeTxt = dg ? { solo: 'Seul', duo: '2 joueurs (même clavier)', online: 'En ligne (coop)' }
+  const modeTxt = dg ? { solo: 'Seul', duo: '2 joueurs (même clavier)', online: 'En ligne (coop, jusqu’à 4)' }
     : { solo: '1 joueur contre l\'IA', duo: '2 joueurs', online: 'En ligne (réseau local)' };
   document.querySelectorAll('[data-key="mode"] button').forEach((b) => { b.textContent = modeTxt[b.dataset.val]; });
   $('arenaSec').classList.toggle('hidden', dg || (online && net.role === 'guest'));
@@ -3185,7 +3553,7 @@ function refreshMenu() {
   if (dg) {
     const rec = dungeonRecord();
     $('keysMenu').innerHTML = controlsHTML(cfg.mode, false) +
-      `<div class="row" style="margin-top:8px"><b>Donjon :</b> tout commence dans la <b>salle d'armes</b> : marche sur la dalle devant une statue pour prendre ce héros (chacun a un petit talent), va voir le <b>vieux marchand</b> pour choisir ton arme (glaive, lance, pavois, hache, marteau, sceptre de feu, grimoire ou arc), puis passe la porte. Traverse ensuite les salles une à une. Élimine tous les ennemis pour ouvrir la porte du fond, ouvre le <b>coffre</b> pour choisir une bénédiction (soin, force, vitalité…), puis franchis la porte. Plus bas, des <b>estrades</b> (monte par l'escalier ou en sautant : d'en haut, on frappe sans être touché au sol) et des <b>pièges à pics</b> (la poussière annonce leur sortie). Un <b>boss</b> garde chaque 5<sup>e</sup> salle : le <b>chef orc</b>, puis le <b>colosse d'airain</b> (son sol rougit avant qu'il retombe : saute ou roule ; s'il charge contre un mur, il reste sonné). Tu te tournes tout seul vers l'ennemi le plus proche · <b>À deux</b> : un héros tombé se relève à la salle suivante, la partie s'arrête quand les deux tombent · Échap = pause` +
+      `<div class="row" style="margin-top:8px"><b>Donjon :</b> tout commence dans la <b>salle d'armes</b> : marche sur la dalle devant une statue pour prendre ce héros (chacun a un petit talent), va voir le <b>vieux marchand</b> pour choisir ton arme (glaive, lance, pavois, hache, marteau, sceptre de feu, grimoire ou arc), puis passe la porte. Traverse ensuite les salles une à une. Élimine tous les ennemis pour ouvrir la porte du fond, ouvre le <b>coffre</b> pour choisir une bénédiction (soin, force, vitalité…), puis franchis la porte. Plus bas, des <b>estrades</b> (monte par l'escalier ou en sautant : d'en haut, on frappe sans être touché au sol) et des <b>pièges à pics</b> (la poussière annonce leur sortie). Un <b>boss</b> garde chaque 5<sup>e</sup> salle : le <b>chef orc</b>, puis le <b>colosse d'airain</b> (son sol rougit avant qu'il retombe : saute ou roule ; s'il charge contre un mur, il reste sonné). Tu te tournes tout seul vers l'ennemi le plus proche · <b>À plusieurs</b> (2 sur un clavier, jusqu'à 4 en ligne : ouvre ton salon dans la salle d'armes) : bloque à côté d'un héros tombé pour le relever, sinon il se relève à la salle suivante ; la partie s'arrête quand tous tombent · Échap = pause` +
       (rec ? `<br><b>Record :</b> salle ${rec}` : '') + '</div>';
     return;
   }
@@ -3297,32 +3665,46 @@ function setupMenu() {
   $('pauseKeysBtn').onclick = openKeysEditor;
   $('kDone').onclick = closeKeysEditor;
   $('kReset').onclick = () => { KEYSETS = cloneKeys(DEFAULT_KEYSETS); keysChanged('Touches par défaut rétablies.'); };
+  for (const id of ['aimBtn', 'pauseAimBtn']) { $(id).textContent = AIM_LABEL[aimMode]; $(id).onclick = () => setAimMode(freeAim() ? 'auto' : 'libre'); }
   $('soundBtn').onclick = () => { soundOn = !soundOn; $('soundBtn').textContent = 'Son : ' + (soundOn ? 'activé' : 'coupé'); };
   refreshMenu();
 }
 
 // =====================================================================
-//  En ligne : serveur.py met les deux joueurs en relation (code à 4 lettres) et relaie les
-//  messages ; ensuite les deux navigateurs font tourner la MÊME simulation et ne s'échangent
-//  que leurs touches (rollback.js), de préférence en direct (WebRTC, net.js).
+//  En ligne : serveur.py met les joueurs en relation (code à 4 lettres ; 2 dans l'arène, jusqu'à 4 dans les
+//  salons du donjon) et relaie les messages (avec la place de l'expéditeur, `fr`) ; ensuite tous les
+//  navigateurs font tourner la MÊME simulation et ne s'échangent que leurs touches (rollback.js), de
+//  préférence en direct (WebRTC, net.js : une liaison par paire de joueurs).
 // =====================================================================
 function netInfo(html) { $('netInfo').innerHTML = html; }
 function netSend(m) { if (net.ws?.readyState === 1) net.ws.send(JSON.stringify(m)); }
 function netClose() {
   const ws = net.ws;
-  net.link?.close();
-  Object.assign(net, { ws: null, link: null, role: null, me: 0, peer: false, peerKind: null, peerWpn: null, peerName: '', peerUnlocked: [], hall: false, halls: [] });
+  for (const l of Object.values(net.links)) l.close();
+  Object.assign(net, NET0());
   rb = null;
   if (ws) ws.close();
 }
-// liaison directe avec l'adversaire (créée dès que les deux joueurs sont dans la partie)
-function netLink() {
-  net.link?.close();
-  net.link = new Link({
-    initiator: net.role === 'host',
-    wsSend: netSend,
-    onMessage: (m) => netMsg(m),
+// liaison directe avec le joueur de cette place (une par autre joueur ; la plus petite place propose)
+function netLink(seat) {
+  net.links[seat]?.close();
+  net.links[seat] = new Link({
+    initiator: net.seat < seat,
+    wsSend: (m) => netSend({ ...m, to: seat }),
+    onMessage: (m) => { if (m && typeof m === 'object') netMsg({ ...m, fr: seat }); },
   });
+}
+function dropLink(seat) { net.links[seat]?.close(); delete net.links[seat]; }
+// paquet du rollback (dst : un seul joueur) : aux autres joueurs de la partie, en direct si possible,
+// sinon en un seul message par le serveur (qui le distribue aux places de `to`)
+function netGame(msg, reliable) {
+  const seats = msg.dst !== undefined ? [net.seats[msg.dst]] : net.seats.filter((s, i) => i !== net.me && !net.gone.includes(i));
+  const ws = [];
+  for (const s of seats) {
+    const l = net.links[s];
+    if (!reliable && l?.state === 'rtc') l.send(msg, false); else ws.push(s);
+  }
+  if (ws.length) netSend({ ...msg, to: ws });
 }
 function netConnect(first) {
   netClose();
@@ -3365,73 +3747,102 @@ function refreshGo() {
 }
 function netStart() {
   if (net.role !== 'host' || !net.peer) return;
-  const m = { mode: 'online', game: cfg.game, p1: cfg.p1, p2: net.peerKind || 'soldier', w1: cfg.w1 || '', w2: net.peerWpn || '', u1: unlockedHeroes(), u2: net.peerUnlocked, arena: cfg.arena, seed: (Math.random() * 4294967296) >>> 0 };
+  if (cfg.game === 'dungeon' || match?.game === 'dungeon') { hallStart(); return; }
+  const m = { mode: 'online', game: 'arena', p1: cfg.p1, p2: firstPeer()?.kind || 'soldier', arena: cfg.arena, seed: (Math.random() * 4294967296) >>> 0 };
   netSend({ t: 'start', ...m });
-  if (m.game === 'dungeon') startDungeon(m); else startMatch(m);
+  startMatch(m);
 }
+// message 'start' du donjon reçu de l'hôte : listes vérifiées (2 à 4 héros, notre place comprise)
+function dungeonStartOf(m) {
+  const seats = Array.isArray(m.seats) ? m.seats : [];
+  const n = seats.length;
+  if (n < 2 || n > MAX_PLAYERS || !seats.every((s, i) => Number.isInteger(s) && s >= 0 && seats.indexOf(s) === i) || !seats.includes(net.seat)) return null;
+  const arr = (a) => (Array.isArray(a) ? a : []);
+  const ks = seats.map((_, i) => (HEROES[arr(m.ks)[i]] ? arr(m.ks)[i] : FIRST_HERO));
+  const ws = seats.map((_, i) => (WEAPON_IDS.includes(arr(m.ws)[i]) ? arr(m.ws)[i] : ''));
+  const us = seats.map((_, i) => cleanUnlocked(arr(m.us)[i]));
+  seats.forEach((s, i) => { if (s !== net.seat) net.peers[s] = { ...net.peers[s], name: cleanName(arr(m.ns)[i]) }; });
+  return { mode: 'online', seats, ks, ws, us, seed: Number.isFinite(+m.seed) ? +m.seed : 1 };
+}
+// salle d'armes (seule ou en ligne) où l'on peut encore accueillir des joueurs
+const hubOpen = () => sim instanceof DungeonSim && game.phase === 'hub' && (inHall() || (net.live && match?.game === 'dungeon'));
 function netMsg(m) {
   if (m.t === 'ri' || m.t === 'rs') { if (rb) rb.receive(m); return; }
-  if (m.t === 'rtc') { net.link?.signal(m); return; }
+  const fr = Number.isInteger(m.fr) && m.fr >= 0 && m.fr !== net.seat ? m.fr : -1;
+  if (m.t === 'rtc') {
+    if (fr < 0) return;
+    if (!net.links[fr] && net.seat > fr) netLink(fr);
+    net.links[fr]?.signal(m);
+    return;
+  }
   switch (m.t) {
     case 'created':
-      Object.assign(net, { role: 'host', me: 0, code: String(m.code ?? ''), hall: !!m.hall, urls: Array.isArray(m.urls) ? m.urls.map(String) : [] });
+      Object.assign(net, { role: 'host', seat: 0, me: 0, code: String(m.code ?? ''), hall: !!m.hall, urls: Array.isArray(m.urls) ? m.urls.map(String) : [] });
       netInfo(hostInfo() + '<br>En attente d’un adversaire…');
       break;
     case 'rooms':
       net.halls = (Array.isArray(m.rooms) ? m.rooms : []).filter((r) => r && /^[A-Z]{4}$/.test(r.code) && HEROES[r.kind])
-        .map((r) => ({ code: r.code, kind: r.kind, wpn: WEAPON_IDS.includes(r.wpn) ? r.wpn : '', name: cleanName(r.name) }));
+        .map((r) => ({ code: r.code, kind: r.kind, wpn: WEAPON_IDS.includes(r.wpn) ? r.wpn : '', name: cleanName(r.name), n: clamp(r.n | 0, 1, MAX_PLAYERS) }));
       break;
-    case 'joined':
-      Object.assign(net, { role: 'guest', me: 1, code: String(m.code ?? ''), peer: true, hall: false });
+    case 'joined': {
+      const seat = Number.isInteger(m.seat) && m.seat > 0 ? m.seat : 1;
+      Object.assign(net, { role: 'guest', seat, me: seat, code: String(m.code ?? ''), peer: true, hall: false, peers: {} });
       lobby.msg = `Connecté au salon ${net.code} : la partie va commencer…`;
       netSend({ t: 'hello', ...myHero() });
-      netLink();
+      // une liaison directe avec chacun de ceux qui sont déjà là (ce sont eux qui la proposent)
+      for (const s of Array.isArray(m.seats) ? m.seats : [0]) if (Number.isInteger(s) && s !== seat && s >= 0) { net.peers[s] = {}; netLink(s); }
       netInfo(`Connecté à la partie <b>${esc(m.code)}</b> ! L’hôte choisit l’arène et lance le combat.`);
       break;
+    }
     case 'peer':
+      if (fr < 0) break;
       net.peer = true;
-      netSend({ t: 'hello', ...myHero() });
-      netLink();
-      netInfo(`Un adversaire a rejoint la partie <b>${esc(net.code)}</b> ! Choisis l’arène puis clique sur COMBATTRE.`);
+      net.peers[fr] = net.peers[fr] ?? {};
+      netSend({ t: 'hello', to: fr, ...myHero() });     // au nouveau venu seulement
+      netLink(fr);
+      if (net.role === 'host') netInfo(`Un adversaire a rejoint la partie <b>${esc(net.code)}</b> ! Choisis l’arène puis clique sur COMBATTRE.`);
       break;
     case 'hello':
-      net.peerKind = CHARS[m.kind] ? m.kind : 'soldier';
-      net.peerWpn = WEAPON_IDS.includes(m.wpn) ? m.wpn : null;
-      net.peerName = cleanName(m.name);
-      net.peerUnlocked = cleanUnlocked(m.unlocked);
+      if (fr < 0) break;
+      net.peers[fr] = { kind: CHARS[m.kind] ? m.kind : 'soldier', wpn: WEAPON_IDS.includes(m.wpn) ? m.wpn : '', name: cleanName(m.name), unlocked: cleanUnlocked(m.unlocked) };
+      net.peer = true;
       if (game.phase === 'menu') menuFighters();
-      if (net.role === 'host' && net.hall && inHall()) hallStart();   // un équipier entre dans notre salon
+      // un équipier entre dans notre salon : la salle d'armes repart avec lui (sauf si l'équipe est déjà dans le donjon)
+      if (net.role === 'host' && net.hall && !(net.live && net.seats.includes(fr))) {
+        if (hubOpen()) hallStart();
+        else if (net.live) netSend({ t: 'full', to: fr });
+      }
       break;
-    case 'start':
-      if (net.role !== 'guest' || !CHARS[m.p1] || !CHARS[m.p2]) break;
-      if (m.game === 'dungeon') startDungeon({ mode: 'online', p1: m.p1, p2: m.p2, w1: m.w1, w2: m.w2, u1: cleanUnlocked(m.u1), u2: cleanUnlocked(m.u2), seed: Number.isFinite(+m.seed) ? +m.seed : 1 });
-      else if (ARENAS[m.arena]) startMatch({ mode: 'online', p1: m.p1, p2: m.p2, arena: m.arena, seed: Number.isFinite(+m.seed) ? +m.seed : 1 });
+    case 'full':
+      if (fr !== 0) break;
+      netClose();
+      lobby.msg = 'Cette équipe est déjà partie dans le donjon.';
+      break;
+    case 'start': {
+      if (net.role !== 'guest' || fr !== 0) break;
+      if (m.game === 'dungeon') { const d = dungeonStartOf(m); if (d) startDungeon(d); }
+      else if (CHARS[m.p1] && CHARS[m.p2] && ARENAS[m.arena]) {
+        startMatch({ mode: 'online', p1: m.p1, p2: m.p2, arena: m.arena, seed: Number.isFinite(+m.seed) ? +m.seed : 1 });
+      }
+      break;
+    }
+    case 'drop':
+      // un joueur est parti en pleine partie : l'hôte envoie son état sans lui, tout le monde repart de là
+      if (net.role !== 'guest' || fr !== 0 || !net.live || !(sim instanceof DungeonSim) || !Number.isInteger(m.e) || m.e <= net.epoch) break;
+      if (!m.s || !Array.isArray(m.s.f) || !m.s.g || m.s.g.np !== sim.g.np || !Array.isArray(m.gone)) break;
+      sim.load(m.s);
+      net.gone = m.gone.filter((i) => Number.isInteger(i) && i >= 0 && i < sim.g.np && i !== net.me);
+      net.epoch = m.e;
+      rb = dungeonRollback();
       break;
     case 'menu':
       if (!net.live) break;
       toMenu(true);
       netInfo('L’adversaire est revenu au menu.' + (net.role === 'host' ? ' Clique sur COMBATTRE pour relancer.' : ''));
       break;
-    case 'bye': {
-      // donjon : on repart seul dans la salle d'armes, avec son héros et son arme (l'hôte garde son salon)
-      const dg = net.live && match?.game === 'dungeon', mine = dg && sim.f[net.me];
-      if (net.live && !dg) toMenu(true);
-      net.link?.close(); net.link = null;
-      if (net.role === 'host') {
-        Object.assign(net, { peer: false, peerKind: null, peerWpn: null, peerName: '', peerUnlocked: [] });
-        if (game.phase === 'menu') menuFighters();
-        netInfo('L’adversaire a quitté la partie.<br>' + hostInfo());
-      } else {
-        netClose();
-        if (game.phase === 'menu') menuFighters();
-        netInfo('L’hôte a fermé la partie.');
-      }
-      if (dg) {
-        startDungeon({ mode: 'solo', p1: mine.kind, w1: mine.wpn, p2: cfg.p2, w2: cfg.w2 });
-        lobby.msg = net.role === 'host' ? 'Ton équipier est parti. Ton salon reste ouvert.' : 'Ton équipier a quitté la partie.';
-      }
+    case 'bye':
+      netBye(Number.isInteger(m.fr) ? m.fr : 0);
       break;
-    }
     case 'error':
       netClose();
       netInfo(esc(m.msg));
@@ -3439,6 +3850,49 @@ function netMsg(m) {
       break;
   }
   refreshMenu();
+}
+// un joueur a quitté la partie (place fr ; 0 : l'hôte, qui ferme la partie)
+function netBye(fr) {
+  const dg = net.live && match?.game === 'dungeon';
+  const solo = (msg) => {
+    const p = sim.f[net.me];
+    startDungeon({ mode: 'solo', p1: p.kind, w1: p.wpn, p2: cfg.p2, w2: cfg.w2 });
+    lobby.msg = msg;
+  };
+  if (fr === 0 && net.role !== 'host') {
+    // donjon : on repart seul dans la salle d'armes, avec son héros et son arme
+    const was = net.live;
+    if (dg) solo('L’hôte a quitté la partie.');
+    else if (was) toMenu(true);
+    netClose();
+    if (game.phase === 'menu') menuFighters();
+    netInfo('L’hôte a fermé la partie.');
+    return;
+  }
+  dropLink(fr);
+  const name = net.peers[fr]?.name;
+  delete net.peers[fr];
+  net.peer = Object.keys(net.peers).length > 0;
+  if (!dg) {
+    if (net.live) toMenu(true);
+    if (game.phase === 'menu') menuFighters();
+    if (net.role === 'host') netInfo('L’adversaire a quitté la partie.<br>' + hostInfo());
+    return;
+  }
+  const i = net.seats.indexOf(fr);
+  if (i < 0 || net.gone.includes(i)) return;       // il n'était pas (ou plus) dans la partie
+  net.gone = [...net.gone, i];
+  if (net.seats.length - net.gone.length < 2) {     // plus que nous : on repart seul (l'hôte garde son salon)
+    solo('Ton équipier est parti. Ton salon reste ouvert.');
+    return;
+  }
+  announce(`${name || 'J' + (i + 1)} EST PARTI`, 'ko', 1.6);
+  if (net.role !== 'host') { rb?.drop(i); return; }  // en attendant l'état de l'hôte : on ne l'attend plus
+  if (game.phase === 'hub') { hallStart(); return; } // salle d'armes : on recommence avec ceux qui restent
+  sim.leave(i);
+  net.epoch++;
+  netSend({ t: 'drop', e: net.epoch, gone: net.gone, s: sim.save() });
+  rb = dungeonRollback();
 }
 
 // =====================================================================
@@ -3490,7 +3944,8 @@ async function setupAccount() {
   $('acNew').onclick = () => accountLogin(true);
   $('acMdp').onkeydown = (e) => { if (e.key === 'Enter') accountLogin(false); };
   $('acOut').onclick = accountLogout;
-  $('acTop').onclick = accountTop;
+  $('acTop').onclick = () => accountTop();
+  $('acTopList').onclick = (e) => { const b = e.target.closest('button[data-par]'); if (b) { b.blur(); accountTop(b.dataset.par); } };
   $('acDefis').onclick = accountChallenges;
   compte.dispo = !!(await api('/api/etat')).data.comptes;
   if (compte.dispo && compte.jeton) {
@@ -3518,13 +3973,38 @@ async function accountLogout() {
   compte.msg = '';
   accountRender();
 }
-async function accountTop() {
+// Classement (api/src/main.rs) : par = 'salle' (meilleure salle atteinte) ou 'ennemis' (ennemis tués au total) ;
+// sans par : ouvre (ou ferme) le classement, dans le dernier ordre choisi
+async function accountTop(par) {
   compte.defis = null;
-  if (compte.top) { compte.top = null; accountRender(); return; }
-  const r = await api('/api/classement');
-  compte.top = r.ok ? r.data.classement : null;
-  compte.msg = r.ok ? '' : r.data.erreur || 'Erreur.';
+  if (!par && compte.top) { compte.top = null; accountRender(); return; }
+  par = par || compte.topPar || 'salle';
+  compte.topPar = par;
+  const r = await api('/api/classement?par=' + par);
+  const d = r.data;
+  compte.top = r.ok && Array.isArray(d.classement) ? { par, liste: d.classement, total: d.total | 0, moi: d.moi ?? null } : null;
+  compte.msg = r.ok ? '' : d.erreur || 'Erreur.';
   accountRender();
+}
+const TOP_TABS = { salle: 'Salle max', ennemis: 'Ennemis tués' };
+const MEDALS = ['🥇', '🥈', '🥉'];
+function topHTML(t) {
+  const val = (x) => (t.par === 'ennemis'
+    ? [`${x.ennemis} ennemi${x.ennemis > 1 ? 's' : ''}`, `salle ${x.record}`]
+    : [`salle ${x.record}`, `${x.ennemis} ennemi${x.ennemis > 1 ? 's' : ''}`]);
+  const row = (x, rang, me) => {
+    const [a, b] = val(x);
+    return `<li class="${me ? 'me' : ''}"><span class="rk">${MEDALS[rang - 1] ?? rang + '.'}</span><b>${esc(x.pseudo)}</b>`
+      + `<span class="val">${a}</span><small>${b} · ${x.parties} partie${x.parties > 1 ? 's' : ''}</small></li>`;
+  };
+  const tabs = '<div class="tabs">' + Object.entries(TOP_TABS).map(([k, n]) => `<button data-par="${k}" class="${k === t.par ? 'on' : ''}">${n}</button>`).join('') + '</div>';
+  if (!t.liste.length) return tabs + '<i>Personne au classement pour l’instant.</i>';
+  const me = myName(), m = t.moi;
+  let html = tabs + '<ol>' + t.liste.map((x, i) => row(x, i + 1, x.pseudo === me)).join('') + '</ol>';
+  if (m && m.rang > t.liste.length) html += `<ol class="moi"><li class="sep">…</li>${row(m.profil, m.rang, true)}</ol>`;
+  html += `<div class="foot">${t.total} joueur${t.total > 1 ? 's' : ''} classé${t.total > 1 ? 's' : ''}`
+    + (m ? ` · tu es <b>${m.rang}<sup>${m.rang === 1 ? 'er' : 'e'}</sup></b>` : me ? ' · termine un donjon pour entrer au classement' : '') + '</div>';
+  return html;
 }
 // Défis des héros (définis et comptés par le serveur : api/src/defis.rs), regroupés par héros
 async function accountChallenges() {
@@ -3575,11 +4055,7 @@ function accountRender() {
   $('acDefisList').classList.toggle('hidden', !compte.defis);
   if (compte.defis) $('acDefisList').innerHTML = challengesHTML(compte.defis);
   $('acTopList').classList.toggle('hidden', !compte.top);
-  if (compte.top) {
-    $('acTopList').innerHTML = compte.top.length
-      ? '<ol>' + compte.top.map((x) => `<li${x.pseudo === myName() ? ' class="me"' : ''}><b>${esc(x.pseudo)}</b> · salle ${x.record} · ${x.ennemis} ennemis</li>`).join('') + '</ol>'
-      : '<i>Personne au classement pour l’instant.</i>';
-  }
+  if (compte.top) $('acTopList').innerHTML = topHTML(compte.top);
   $('acMsg').textContent = compte.msg;
   lobby.key = '';     // le pseudo apparaît dans le panneau des salons
   if (compte.ready && clampHeroes() && game.phase === 'menu') menuScene();
@@ -3601,10 +4077,18 @@ function myHero() {
   return { ...(p ? { kind: p.kind, wpn: p.wpn } : { kind: cfg.p1, wpn: cfg.w1 || '' }), name: myName(), unlocked: unlockedHeroes() };
 }
 function lobbyWs(m) { if (net.ws?.readyState === 1) netSend(m); else netConnect(m); }
+// (hôte) lance la salle d'armes en ligne avec tous les joueurs du salon qui se sont présentés (hello),
+// chacun avec son héros et son arme (ceux de la salle d'armes en ligne en cours s'il y en a une)
 function hallStart() {
-  const me = myHero();
-  const m = { mode: 'online', game: 'dungeon', p1: me.kind, w1: me.wpn, p2: net.peerKind || 'soldier', w2: net.peerWpn || '',
-    u1: unlockedHeroes(), u2: net.peerUnlocked, seed: (Math.random() * 4294967296) >>> 0 };
+  if (net.role !== 'host') return;
+  const cur = {};
+  if (net.live && sim instanceof DungeonSim) net.seats.forEach((s, i) => { const p = sim.f[i]; if (p && !p.gone) cur[s] = { kind: p.kind, wpn: p.wpn }; });
+  const seats = [0, ...Object.keys(net.peers).map(Number).filter((s) => net.peers[s].kind).sort((a, b) => a - b)].slice(0, MAX_PLAYERS);
+  if (seats.length < 2) return;
+  const me = myHero(), info = (s) => (s === 0 ? { ...me, ...cur[0] } : { ...net.peers[s], ...cur[s] });
+  const m = { mode: 'online', game: 'dungeon', seats, ks: seats.map((s) => info(s).kind), ws: seats.map((s) => info(s).wpn || ''),
+    us: seats.map((s) => (s === 0 ? unlockedHeroes() : net.peers[s].unlocked)), ns: seats.map((s) => (s === 0 ? myName() : net.peers[s].name)),
+    seed: (Math.random() * 4294967296) >>> 0 };
   netSend({ t: 'start', ...m });
   startDungeon(m);
 }
@@ -3615,7 +4099,11 @@ function setupLobby() {
     b.blur();                         // sinon Espace (saut) le recliquerait
     lobby.msg = '';
     if (b.dataset.act === 'open') { lobbyWs({ t: 'open', ...myHero(), token: compte.jeton }); lobby.wait = performance.now() + 4000; lobby.msg = 'Ouverture du salon…'; }
-    else if (b.dataset.act === 'close') { netSend({ t: 'close' }); Object.assign(net, { role: null, code: '', hall: false, peer: false }); }
+    else if (b.dataset.act === 'close') {
+      netSend({ t: 'close' });
+      for (const l of Object.values(net.links)) l.close();
+      Object.assign(net, { role: null, seat: -1, code: '', hall: false, peer: false, peers: {}, links: {} });
+    }
     lobbyRender();
   };
   $('lbList').onclick = (e) => {
@@ -3637,8 +4125,10 @@ function setupLobby() {
 // à chaque image : panneau visible dans la salle d'armes (seul) ; liste des salons redemandée toutes
 // les 2 s (temps réel : le temps de jeu peut ralentir)
 function lobbySync() {
-  const on = inHall();
-  setCls('lobby', 'hidden', !on);
+  const on = inHall(), live = !on && net.live && net.code && hubOpen();
+  setCls('lobby', 'hidden', !on && !live);
+  setCls('lobby', 'live', !!live);
+  if (live) { lobbyRender(); return; }
   if (!on) { lobby.next = 0; return; }
   const now = performance.now();
   if (lobby.wait && net.hall) { lobby.wait = 0; lobby.msg = ''; }
@@ -3654,12 +4144,21 @@ function lobbySync() {
   lobbyRender();
 }
 function lobbyRender() {
-  const key = JSON.stringify([net.role, net.code, net.hall, net.halls, lobby.msg, lobby.down, myName()]);
+  const live = net.live, np = live ? net.seats.length - net.gone.length : 0;
+  const key = JSON.stringify([net.role, net.code, net.hall, net.halls, lobby.msg, lobby.down, myName(), live, np]);
   if (key === lobby.key) return;
   lobby.key = key;
-  const who = (r) => `${r.name ? `<b>${esc(r.name)}</b> · ` : ''}${esc(HEROES[r.kind].name)}${r.wpn ? ' · ' + esc(WEAPONS[r.wpn].name) : ''}`;
+  if (live) {
+    // salle d'armes en ligne : qui est là, et combien de places restent
+    const more = np < MAX_PLAYERS ? (net.hall ? ` D'autres amis peuvent encore vous rejoindre (${MAX_PLAYERS - np} place${MAX_PLAYERS - np > 1 ? 's' : ''}).` : '') : ' Le salon est complet.';
+    $('lbMine').innerHTML = `Salon <span class="code">${esc(net.code)}</span> · ${np} / ${MAX_PLAYERS} joueurs.${more}`;
+    $('lbList').innerHTML = '';
+    setTxt('lbMsg', '');
+    return;
+  }
+  const who = (r) => `${r.name ? `<b>${esc(r.name)}</b> · ` : ''}${esc(HEROES[r.kind].name)}${r.wpn ? ' · ' + esc(WEAPONS[r.wpn].name) : ''} · ${r.n} / ${MAX_PLAYERS}`;
   $('lbMine').innerHTML = net.role === 'host' && net.hall
-    ? `Ton salon <span class="code">${esc(net.code)}</span> est ouvert : un ami peut le rejoindre depuis sa salle d'armes.<button data-act="close">Fermer</button>`
+    ? `Ton salon <span class="code">${esc(net.code)}</span> est ouvert : jusqu'à ${MAX_PLAYERS - 1} amis peuvent le rejoindre depuis leur salle d'armes.<button data-act="close">Fermer</button>`
     : net.role === 'guest' ? '' : '<button class="main" data-act="open">Ouvrir mon salon</button>';
   $('lbList').innerHTML = lobby.down ? '<i>Serveur de jeu injoignable : lance le jeu avec jouer.bat (Windows) ou jouer.sh (Linux).</i>'
     : net.halls.length ? net.halls.map((r) => `<button data-code="${esc(r.code)}"><span>${who(r)}</span><b>${esc(r.code)}</b></button>`).join('')
@@ -3808,5 +4307,5 @@ setInterval(() => { if (dbg.msgT > 0) dbg.msgT -= 0.25; dbgRefresh(); }, 250);
 
 // Accès de débogage et de test (uniquement avec ?debug dans l'adresse)
 if (new URLSearchParams(location.search).has('debug')) {
-  window.__game = { get sim() { return sim; }, get rb() { return rb; }, get net() { return net; }, game, cfg, get F() { return F; }, startMatch, netStart, startDungeon };
+  window.__game = { get sim() { return sim; }, get rb() { return rb; }, get net() { return net; }, game, cfg, get F() { return F; }, startMatch, netStart, startDungeon, reticle };
 }

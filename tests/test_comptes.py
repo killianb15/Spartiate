@@ -197,6 +197,32 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(self.api('/api/partie', body, jeton=a)[0], 400, body)
         self.assertEqual(self.api('/api/partie', {'salle': 3, 'ennemis': 1})[0], 401)
 
+    def test_classement_salle_et_ennemis(self):
+        # Achille descend loin, Ajax tue beaucoup, Hector entre les deux
+        jetons = {}
+        for pseudo, parties in [('Achille', [(20, 10)]), ('Ajax', [(6, 90), (5, 80)]), ('Hector', [(12, 60)])]:
+            jetons[pseudo] = self.inscrire(pseudo)
+            for salle, ennemis in parties:
+                self.assertEqual(self.api('/api/partie', {'salle': salle, 'ennemis': ennemis}, jeton=jetons[pseudo])[0], 200)
+        pseudos = lambda r: [p['pseudo'] for p in r['classement']]
+        st, r = self.api('/api/classement?par=salle')
+        self.assertEqual((st, r['par'], pseudos(r), r['total'], r['moi']), (200, 'salle', ['Achille', 'Hector', 'Ajax'], 3, None))
+        st, r = self.api('/api/classement?par=ennemis', jeton=jetons['Hector'])
+        self.assertEqual((r['par'], pseudos(r)), ('ennemis', ['Ajax', 'Hector', 'Achille']))
+        self.assertEqual(r['classement'][0]['ennemis'], 170, 'total de toutes ses parties')
+        self.assertEqual((r['moi']['rang'], r['moi']['profil']['pseudo']), (2, 'Hector'))
+        # ordre inconnu : par salle (jamais la valeur reçue dans la requête SQL)
+        for q in ['?par=id', "?par=record%20ASC;--", '']:
+            st, r = self.api('/api/classement' + q)
+            self.assertEqual((st, r['par'], pseudos(r)[0]), (200, 'salle', 'Achille'), q)
+        # au-delà des 10 premiers : le rang du joueur est quand même donné ; sans partie, pas de rang
+        for k in range(10):
+            j = self.inscrire(f'Hoplite{k}')
+            self.api('/api/partie', {'salle': 30 + k, 'ennemis': 1}, jeton=j)
+        st, r = self.api('/api/classement?par=salle', jeton=jetons['Ajax'])
+        self.assertEqual((len(r['classement']), r['total'], r['moi']['rang']), (10, 13, 13))
+        self.assertIsNone(self.api('/api/classement', jeton=self.inscrire('Paris'))[1]['moi'])
+
     def test_defis(self):
         st, r = self.api('/api/defis')
         self.assertEqual(st, 200)
@@ -317,6 +343,15 @@ class RelaisTest(unittest.TestCase):
         self.assertEqual(self.api('/api/profil', jeton=r['jeton'])[1]['profil']['pseudo'], 'Thémistocle')
         self.assertEqual(self.api('/api/sante')[0], 404, 'route interne non relayée')
         self.assertEqual(self.api('/api/inscription', raw=b'{"x": "' + b'a' * 5000 + b'"}')[0], 413)
+
+    def test_relais_ordre_du_classement(self):
+        j = self.api('/api/inscription', {'pseudo': 'Pericles', 'mdp': 'athenes-1'})[1]['jeton']
+        self.api('/api/partie', {'salle': 3, 'ennemis': 9}, jeton=j)
+        self.assertEqual(self.api('/api/classement?par=ennemis', jeton=j)[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement?x=1&par=ennemis')[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement?par=ennemis&par=x')[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement?par=autre')[1]['par'], 'salle', 'valeur inconnue : non relayée')
+        self.assertEqual(self.api('/api/classement?par=ennemis', jeton=j)[1]['moi']['rang'], 1)
 
     def test_salon_affiche_le_pseudo_du_compte(self):
         st, r = self.api('/api/inscription', {'pseudo': 'Xerxes', 'mdp': 'perse-123'})

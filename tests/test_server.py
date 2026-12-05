@@ -158,10 +158,11 @@ class ServerTest(unittest.TestCase):
     def test_create_join_relay(self):
         h, g, code = self.pair()
         self.assertEqual(len(code), 4)
-        h.send('{"t":"state","x":1}')
-        self.assertEqual(g.recv(), '{"t":"state","x":1}')
+        # relayé avec la place de l'expéditeur (fr), même si le message en inventait une
+        h.send('{"t":"state","x":1,"fr":3}')
+        self.assertEqual(g.recv_json(), {'t': 'state', 'x': 1, 'fr': 0})
         g.send('{"t":"input","k":2}')
-        self.assertEqual(h.recv(), '{"t":"input","k":2}')
+        self.assertEqual(h.recv_json(), {'t': 'input', 'k': 2, 'fr': 1})
 
     def test_unknown_code(self):
         g = self.client()
@@ -205,15 +206,15 @@ class ServerTest(unittest.TestCase):
         h.send('{"t":"fin"}')
         got = 0
         while True:
-            m = g.recv(3)
-            if m == '{"t":"fin"}':
+            m = g.recv_json(3)
+            if m['t'] == 'fin':
                 break
             got += 1
         self.assertLess(got, total)
         self.assertGreaterEqual(got, 400)
         # toujours utilisable dans les deux sens
         g.send('{"t":"ok"}')
-        self.assertEqual(h.recv(), '{"t":"ok"}')
+        self.assertEqual(h.recv_json()['t'], 'ok')
         self.pair()
 
     def test_rtc_signaling_both_ways(self):
@@ -224,12 +225,82 @@ class ServerTest(unittest.TestCase):
         ]
         for m in msgs:
             h.send_json(**m)
-            self.assertEqual(g.recv_json(), m)
+            self.assertEqual(g.recv_json(), {**m, 'fr': 0})
         ans = {'t': 'rtc', 'k': 'answer', 'sdp': 'v=0\r\n'}
         g.send_json(**ans)
-        self.assertEqual(h.recv_json(), ans)
+        self.assertEqual(h.recv_json(), {**ans, 'fr': 1})
         g.send_json(**msgs[1])
-        self.assertEqual(h.recv_json(), msgs[1])
+        self.assertEqual(h.recv_json(), {**msgs[1], 'fr': 1})
+
+    def open_hall(self):
+        h = self.client()
+        h.send_json(t='open', kind='orc', wpn='axe')
+        m = h.recv_json()
+        self.assertEqual(m['seats'], 4)
+        return h, m['code']
+
+    def test_hall_four_players_routing(self):
+        h, code = self.open_hall()
+        gs = []
+        for seat in (1, 2, 3):
+            g = self.client()
+            g.send_json(t='join', code=code)
+            m = g.recv_json()
+            self.assertEqual((m['t'], m['seat']), ('joined', seat))
+            self.assertEqual(m['seats'], list(range(seat + 1)))
+            for o in [h] + gs:
+                self.assertEqual(o.recv_json(), {'t': 'peer', 'fr': seat})
+            gs.append(g)
+        # complet : un cinquième est refusé
+        x = self.client()
+        x.send_json(t='join', code=code)
+        self.assertEqual(x.recv_json()['t'], 'error')
+        # sans 'to' : à tous les autres ; avec 'to' : seulement à ces places
+        gs[1].send_json(t='ri', i=[1])
+        for o in (h, gs[0], gs[2]):
+            self.assertEqual(o.recv_json(), {'t': 'ri', 'i': [1], 'fr': 2})
+        gs[1].expect_silence()
+        h.send_json(t='rtc', to=3, sdp='x')
+        self.assertEqual(gs[2].recv_json(), {'t': 'rtc', 'to': 3, 'sdp': 'x', 'fr': 0})
+        gs[0].send_json(t='ri', to=[0, 2], i=[2])
+        self.assertEqual(h.recv_json()['fr'], 1)
+        self.assertEqual(gs[1].recv_json()['fr'], 1)
+        gs[2].expect_silence()
+        # un invité part : les autres le savent (bye avec sa place) et sa place se libère
+        gs[1].close()
+        for o in (h, gs[0], gs[2]):
+            self.assertEqual(o.recv_json(), {'t': 'bye', 'fr': 2})
+        y = self.client()
+        y.send_json(t='join', code=code)
+        self.assertEqual(y.recv_json()['seat'], 2)
+        for o in (h, gs[0], gs[2]):
+            self.assertEqual(o.recv_json(), {'t': 'peer', 'fr': 2})
+        # l'hôte part : tout le monde reçoit bye
+        h.close()
+        for o in (gs[0], gs[2], y):
+            self.assertEqual(o.recv_json(), {'t': 'bye', 'fr': 0})
+
+    def test_hall_hide_show(self):
+        h, code = self.open_hall()
+        g = self.client()
+        g.send_json(t='join', code=code)
+        g.recv_json()
+        h.recv_json()
+        x = self.client()
+        x.send_json(t='list')
+        self.assertEqual([(r['code'], r['n']) for r in x.recv_json()['rooms']], [(code, 2)])   # encore 2 places
+        # l'équipe passe la porte : le salon n'est plus proposé ni joignable (un invité ne peut pas le fermer)
+        g.send_json(t='hide')
+        x.send_json(t='list')
+        self.assertEqual(len(x.recv_json()['rooms']), 1)
+        h.send_json(t='hide')
+        x.send_json(t='list')
+        self.assertEqual(x.recv_json()['rooms'], [])
+        x.send_json(t='join', code=code)
+        self.assertEqual(x.recv_json()['t'], 'error')
+        h.send_json(t='show')
+        x.send_json(t='join', code=code)
+        self.assertEqual(x.recv_json()['t'], 'joined')
 
     def test_hall_listed_then_hidden_when_full(self):
         h, x = self.client(), self.client()
@@ -241,7 +312,7 @@ class ServerTest(unittest.TestCase):
         x.send_json(t='list')
         rooms = x.recv_json()
         self.assertEqual(rooms['t'], 'rooms')
-        self.assertEqual(rooms['rooms'], [{'code': code, 'kind': 'orc', 'wpn': 'gloves', 'name': ''}])   # sans compte : pas de pseudo
+        self.assertEqual(rooms['rooms'], [{'code': code, 'kind': 'orc', 'wpn': 'gloves', 'name': '', 'n': 1}])   # sans compte : pas de pseudo
         # l'hôte ne se voit pas dans la liste
         h.send_json(t='list')
         self.assertEqual(h.recv_json()['rooms'], [])
@@ -251,14 +322,21 @@ class ServerTest(unittest.TestCase):
         self.assertFalse(p.recv_json()['hall'])
         x.send_json(t='list')
         self.assertEqual(len(x.recv_json()['rooms']), 1)
-        # on rejoint depuis la liste : le salon complet disparaît
+        # on rejoint depuis la liste : le salon complet (4 joueurs) disparaît
         x.send_json(t='join', code=code)
         self.assertEqual(x.recv_json()['t'], 'joined')
         self.assertEqual(h.recv_json()['t'], 'peer')
+        others = []
+        for _ in range(2):
+            o = self.client()
+            o.send_json(t='join', code=code)
+            self.assertEqual(o.recv_json()['t'], 'joined')
+            self.assertEqual(h.recv_json()['t'], 'peer')
+            others.append(o)
         y = self.client()
         y.send_json(t='list')
         self.assertEqual(y.recv_json()['rooms'], [])
-        # l'invité repart : le salon est de nouveau proposé
+        # un invité repart : le salon est de nouveau proposé
         x.close()
         self.assertEqual(h.recv_json()['t'], 'bye')
         y.send_json(t='list')
