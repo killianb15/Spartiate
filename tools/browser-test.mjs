@@ -12,7 +12,8 @@
 //     objets : salle au trésor, fiche, ramassage, transformation, états des ennemis, fin de partie ;
 //     carte : la carte des chemins (choix au clavier, consultation M), un événement, une élite, un trésor ;
 //     biomes : une salle de chaque biome, boss compris ; boss : le colosse et l'outil de débogage F2 ;
-//     gloves : les gants de boxe, gros plans du héros au repos, en garde, en frappe, puis en salle 1)
+//     gloves : les gants de boxe, gros plans du héros au repos, en garde, en frappe, puis en salle 1 ;
+//     visee : tir à l'arc vers la souris (réticule), manette simulée (stick droit, menu de pause), réglage Visée)
 //  compte / amis : avec un serveur relié à l'API de TEST (SPARTIATE_API=http://127.0.0.1:8125) ; amis : demande d'ami,
 //     acceptation, classements Monde / Amis, salon d'un ami dans la salle d'armes, invitation reçue puis acceptée
 //  Sortie : CHARGE true/false, lignes ETAT (combattants : [type, camp, état, PV]), ERREURS n + détail.
@@ -152,7 +153,7 @@ if (scenario === 'amis') {
   ws.close();
   process.exit(0);
 }
-const wpn = { tome: 'tome', staff: 'staff', shop: 'sword', sorcier: 'sword', gloves: 'gloves' }[scenario] ?? 'tome';
+const wpn = { tome: 'tome', staff: 'staff', shop: 'sword', sorcier: 'sword', gloves: 'gloves', visee: 'bow' }[scenario] ?? 'tome';
 await evalJs(`localStorage.setItem('spartiate-cfg', JSON.stringify({ game: 'dungeon', mode: 'solo', diff: '1', p1: '${scenario === 'gloves' ? 'soldier' : 'archer'}', p2: 'orc', w1: '${wpn}', arena: 'colisee' })); true`);
 // le panneau F2 demande un code : déverrouillé pour cet onglet (sauf dans le scénario qui teste ce verrou)
 if (scenario !== 'code') await evalJs(`sessionStorage.setItem('spartiate-dbg', '1'); true`);
@@ -355,6 +356,81 @@ if (scenario === 'biomes') {
     await shot('salle-' + n);
     console.log('SALLE', n, 'titre:', titre, 'obstacles:', await evalJs(`JSON.stringify(spartiate.sim.room.obs.map((o) => o.kind))`));
   }
+  console.log('ERREURS', errors.length);
+  for (const e of [...new Set(errors)].slice(0, 30)) console.log('  ', e);
+  ws.close();
+  process.exit(0);
+}
+if (scenario === 'visee') {
+  // salle 1, ennemis immobiles : un à droite du héros (+x), les autres loin
+  await evalJs(`spartiate.debugGoto(1); true`);
+  await waitFor(`spartiate.sim.g.phase === 'fight'`, 60000);
+  const place = () => evalJs(`(() => { const s = spartiate.sim; s.debugGod(true); let k = 0; for (const e of s.f) if (e.team === 1) { s.ais[e.idx] = null; Object.assign(e, k++ ? { x: -6, z: 6 } : { x: 4, z: 0 }); spartiate.views[e.idx].snapPos = true; }
+    Object.assign(s.f[0], { x: 0, z: 0 }); spartiate.views[0].snapPos = true; s.pr.length = 0; return true; })()`);
+  await place();
+  await sleep(1500);
+  // position à l'écran d'un point du monde (à hauteur de poitrine)
+  const scr = (x, z) => evalJs(`(() => { const v = new spartiate.camera.position.constructor(${x}, 1, ${z}).project(spartiate.camera); return [Math.round((v.x + 1) / 2 * innerWidth), Math.round((1 - v.y) / 2 * innerHeight)]; })()`);
+  const arrow = () => evalJs(`(() => { const a = spartiate.sim.pr[0]; return a ? [+a.vx.toFixed(1), +a.vz.toFixed(1)] : null; })()`);
+  const [mx, my] = await scr(0, -4);    // on vise le fond de la salle (-z), loin de l'ennemi
+  for (const d of [30, 0]) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx + d, y: my + d });
+  await sleep(600);
+  console.log('RETICULE', await evalJs(`JSON.stringify({ visible: __game.reticle?.visible ?? null, curseur: document.querySelector('canvas').style.cursor })`));
+  await place();
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mx, y: my, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mx, y: my, button: 'left', clickCount: 1 });
+  await waitFor(`spartiate.sim.pr.length > 0`, 20000);
+  console.log('SOURIS fleche (vx, vz) vers -z :', await arrow());
+  await shot('souris-tir');
+  // clic droit maintenu = bloquer
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mx, y: my, button: 'right', clickCount: 1 });
+  await waitFor(`spartiate.sim.f[0].state === 'block'`, 10000);
+  console.log('CLIC DROIT', await evalJs(`spartiate.sim.f[0].state`));
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mx, y: my, button: 'right', clickCount: 1 });
+  // touche d'attaque du clavier : retour à la visée automatique (vers l'ennemi, +x)
+  await sleep(500); await place(); await sleep(300);
+  await tap('KeyF');
+  await waitFor(`spartiate.sim.pr.length > 0`, 20000);
+  console.log("CLAVIER flèche vers l'ennemi (+x) :", await arrow(), 'curseur :', await evalJs(`document.querySelector('canvas').style.cursor || 'normal'`));
+  // manette simulée : stick droit vers la gauche de l'écran + bouton X
+  await evalJs(`(() => { const b = () => Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+    window.__pad = { index: 0, id: 'manette de test', connected: true, mapping: 'standard', axes: [0, 0, 0, 0], buttons: b() };
+    navigator.getGamepads = () => [window.__pad]; return true; })()`);
+  const pad = (axes, btn) => evalJs(`(() => { const p = window.__pad; p.axes = ${JSON.stringify(axes)}; p.buttons.forEach((x, i) => { x.pressed = ${JSON.stringify(btn)}.includes(i); x.value = x.pressed ? 1 : 0; }); return true; })()`);
+  await sleep(500); await place(); await sleep(300);
+  await pad([0, 0, -1, 0], []); await sleep(300);
+  await pad([0, 0, -1, 0], [2]); await sleep(250);
+  await pad([0, 0, -1, 0], []);
+  await waitFor(`spartiate.sim.pr.length > 0`, 20000);
+  const left = await evalJs(`(() => { const a = spartiate.sim.pr[0], c = spartiate.camera; const v = new c.position.constructor(a.vx, 0, a.vz); const r = new c.position.constructor(1, 0, 0).applyQuaternion(c.quaternion); return +(v.x * r.x + v.z * r.z).toFixed(1); })()`);
+  console.log("MANETTE flèche vers la gauche de l'écran (composante droite < 0) :", left);
+  await shot('manette-tir');
+  await pad([0, 0, 0, 0], []);
+  // stick gauche : le héros avance
+  const x0 = await evalJs(`spartiate.sim.f[0].x`);
+  await pad([1, 0, 0, 0], []); await sleep(1200); await pad([0, 0, 0, 0], []);
+  console.log('MANETTE déplacement', (await evalJs(`spartiate.sim.f[0].x`)) - x0 > 0.3 || (await evalJs(`Math.hypot(spartiate.sim.f[0].x, spartiate.sim.f[0].z)`)) > 0.3);
+  // Start = pause, croix bas = bouton suivant, A = valider (Reprendre)
+  await pad([0, 0, 0, 0], [9]); await sleep(300); await pad([0, 0, 0, 0], []); await sleep(400);
+  console.log('PAUSE', await evalJs(`__game.game.paused`), await evalJs(`document.querySelector('#pause .padfocus')?.id`));
+  await pad([0, 0, 0, 0], [13]); await sleep(300); await pad([0, 0, 0, 0], []); await sleep(300);
+  console.log('BAS', await evalJs(`document.querySelector('#pause .padfocus')?.id`));
+  await shot('manette-pause');
+  await pad([0, 0, 0, 0], [12]); await sleep(300); await pad([0, 0, 0, 0], []); await sleep(300);
+  await pad([0, 0, 0, 0], [0]); await sleep(300); await pad([0, 0, 0, 0], []); await sleep(400);
+  console.log('REPRISE', !(await evalJs(`__game.game.paused`)));
+  // réglage « Visée : automatique » (bouton de la pause) : la souris ne vise plus, le tir va vers l'ennemi (+x)
+  await evalJs(`document.getElementById('pauseAimBtn').click(); true`);
+  console.log('REGLAGE', await evalJs(`document.getElementById('aimBtn').textContent + ' / ' + localStorage.getItem('spartiate-visee')`));
+  await place(); await sleep(300);
+  for (const d of [30, 0]) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx + d, y: my + d });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: mx, y: my, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mx, y: my, button: 'left', clickCount: 1 });
+  await waitFor(`spartiate.sim.pr.length > 0`, 20000);
+  console.log("AUTO flèche vers l'ennemi (+x) :", await arrow(), 'réticule :', await evalJs(`__game.reticle.visible`), 'curseur :', await evalJs(`document.querySelector('canvas').style.cursor || 'normal'`));
+  await shot('visee-auto');
+  await evalJs(`document.getElementById('aimBtn').click(); true`);
+  console.log('RETOUR', await evalJs(`document.getElementById('pauseAimBtn').textContent + ' / ' + localStorage.getItem('spartiate-visee')`));
   console.log('ERREURS', errors.length);
   for (const e of [...new Set(errors)].slice(0, 30)) console.log('  ', e);
   ws.close();

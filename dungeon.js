@@ -1772,7 +1772,7 @@ export class DungeonSim extends Sim {
     const srcs = f.map((e, i) => (i < np ? hin(i ? in1 : in0, e) : (ph === 'fight' && e.state !== 'dead' && !e.sp && this.ais[i] ? this.ais[i].update(adt) : NEUTRAL)));
     for (let p = 0; p < f.length; p++) {
       const src = srcs[p], inp = this.inp[p];
-      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk;
+      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk; inp.aim = src.aim | 0;
       for (let k = 0; k < ACTS.length; k++) if (src.press & PRESS[ACTS[k]]) inp[ACTS[k]] = 0.18;
       for (const a of ACTS) inp[a] = Math.max(0, inp[a] - dt);
       // Ivresse de Dionysos : le héros titube (sa direction tourne d'avant en arrière)

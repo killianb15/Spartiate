@@ -22,11 +22,12 @@ export const CHECK_EVERY = 30;
 const MAX_PACKET = 24;       // entrées envoyées par paquet (redondance contre la perte)
 const KEEP = 180;            // images d'historique conservées pour les entrées
 
-const same = (a, b) => a.mx === b.mx && a.mz === b.mz && a.blk === b.blk && a.press === b.press;
-const enc = (i) => [i.mx, i.mz, (i.blk ? 1 : 0) | (i.press << 1)];
-const dec = (a) => ({ mx: a[0] | 0, mz: a[1] | 0, blk: (a[2] & 1) === 1, press: (a[2] >> 1) & 63 });
+// entrée : déplacement, blocage, touches pressées (6 bits) et visée libre (aim : 0 à 256, voir sim.js)
+const same = (a, b) => a.mx === b.mx && a.mz === b.mz && a.blk === b.blk && a.press === b.press && (a.aim | 0) === (b.aim | 0);
+const enc = (i) => [i.mx, i.mz, (i.blk ? 1 : 0) | (i.press << 1) | ((i.aim | 0) << 7)];
+const dec = (a) => ({ mx: a[0] | 0, mz: a[1] | 0, blk: (a[2] & 1) === 1, press: (a[2] >> 1) & 63, aim: (a[2] >> 7) & 511 });
 const clampI = (v) => Math.max(-127, Math.min(127, v | 0));
-function clean(i) { return { mx: clampI(i.mx), mz: clampI(i.mz), blk: !!i.blk, press: i.press & 63 }; }
+function clean(i) { const aim = i.aim | 0; return { mx: clampI(i.mx), mz: clampI(i.mz), blk: !!i.blk, press: i.press & 63, aim: aim >= 0 && aim <= 256 ? aim : 0 }; }
 
 // signature d'un événement pour ne pas le rejouer après une correction
 function sig(e) {
@@ -70,7 +71,7 @@ export class Rollback {
   remoteInput(k) {
     const known = this.inputs[this.rem].get(k);
     if (known) return known;
-    return { mx: this.lastRem.mx, mz: this.lastRem.mz, blk: this.lastRem.blk, press: 0 };
+    return { mx: this.lastRem.mx, mz: this.lastRem.mz, blk: this.lastRem.blk, press: 0, aim: this.lastRem.aim | 0 };
   }
 
   stepFrame(k, resim) {

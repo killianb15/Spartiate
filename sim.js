@@ -9,7 +9,7 @@
 //    d'événements dans sim.ev ; l'animation est décrite par des champs (anim*) que
 //    la vue lit. La simulation ne sait rien de l'affichage.
 // =====================================================================
-import { sin, cos, atan2, exp, hypot, lerpAng, Rng } from './dmath.js';
+import { sin, cos, atan2, exp, hypot, lerpAng, Rng, TAU } from './dmath.js';
 
 export const DT = 1 / 60;
 export const FIGHT_R = 7;
@@ -127,8 +127,14 @@ export const knockOf = (f) => (f.stoneT > 0 ? SPELLS.stone.knock : 1);
 // Entrée d'un joueur pour une image : déplacement quantifié (-127..127), blocage, touches pressées (bits)
 export const PRESS = { atk: 1, par: 2, brk: 4, jump: 8, roll: 16, spell: 32 };
 export const ACTS = ['atk', 'par', 'brk', 'jump', 'roll', 'spell'];
-export const NEUTRAL = Object.freeze({ mx: 0, mz: 0, blk: false, press: 0 });
+export const NEUTRAL = Object.freeze({ mx: 0, mz: 0, blk: false, press: 0, aim: 0 });
 export const quant = (v) => Math.max(-127, Math.min(127, Math.round(v * 127)));
+// Visée libre (souris, stick droit) : aim = 0 sans visée, sinon 1 + direction en 256 crans autour de l'axe vertical.
+// Une arme à distance tire alors dans cette direction au lieu de viser l'ennemi le plus proche.
+export const AIM_N = 256;
+export const aimOf = (yaw) => 1 + ((Math.round(yaw / TAU * AIM_N) % AIM_N) + AIM_N) % AIM_N;
+export const aimYaw = (a) => (a - 1) * TAU / AIM_N;
+const AIM_CONE = 0.97;      // cosinus du cône (≈ 14°) où un ennemi visé règle la hauteur du tir
 
 const fx = (f) => sin(f.yaw);
 const fz = (f) => cos(f.yaw);
@@ -157,7 +163,7 @@ export function newFighter(idx) {
     totT: 0, totX: 0, totY: 0, totZ: 0, totK: 0,
   };
 }
-export const newInput = () => ({ mx: 0, mz: 0, blk: false, atk: 0, par: 0, brk: 0, jump: 0, roll: 0, spell: 0 });
+export const newInput = () => ({ mx: 0, mz: 0, blk: false, aim: 0, atk: 0, par: 0, brk: 0, jump: 0, roll: 0, spell: 0 });
 
 export class Sim {
   // kinds : personnage de chaque combattant ('archer' tire des flèches, chacun a son sort)
@@ -283,7 +289,7 @@ export class Sim {
 
     [in0, in1].forEach((src, p) => {
       const inp = this.inp[p];
-      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk;
+      inp.mx = src.mx / 127; inp.mz = src.mz / 127; inp.blk = !!src.blk; inp.aim = src.aim | 0;
       for (let k = 0; k < ACTS.length; k++) if (src.press & PRESS[ACTS[k]]) inp[ACTS[k]] = BUF;
       for (const a of ACTS) inp[a] = Math.max(0, inp[a] - dt);
     });
@@ -356,6 +362,7 @@ export class Sim {
   fire(f, opp) {
     const k = wpnOf(f).fire ? 1 : 0, speed = k ? FIRE.speed : SHOT.speed;
     const sx = fx(f), sz = fz(f), y0 = f.y + 1.05;
+    if (this.inp[f.idx]?.aim > 0) opp = this.aimFoe(f, sx, sz);   // visée libre : la hauteur suit l'ennemi visé (s'il y en a un)
     const x0 = f.x + sx * 0.5, z0 = f.z + sz * 0.5;
     // visée verticale vers la poitrine de la cible (estrades, sauts)
     let vy = 0;
@@ -365,6 +372,17 @@ export class Sim {
     }
     this.pr.push({ x: x0, y: y0, z: z0, vx: sx * speed, vy, vz: sz * speed, o: f.idx, t: 0, k });
     this.emit('sfx', k ? 'fireball' : 'bow');
+  }
+  // visée libre : l'adversaire le plus proche dans le cône de tir (sx, sz), ou null (tir à plat)
+  aimFoe(f, sx, sz) {
+    let best = null, bd = 1e9;
+    for (const d of this.f) {
+      if (d === f || d.state === 'dead' || d.gone || !this.foeOf(f.idx, d)) continue;
+      const dx = d.x - f.x, dz = d.z - f.z, dist = hypot(dx, dz);
+      if (dist < 0.3 || dist > bd || (dx * sx + dz * sz) / dist < AIM_CONE) continue;
+      best = d; bd = dist;
+    }
+    return best;
   }
   // explosion de la boule de feu a : blesse tous les adversaires du lanceur dans le rayon
   explode(a) {
@@ -787,8 +805,10 @@ export class Sim {
     const moving = hypot(mx, mz) > 0.1;
     const gy = this.groundY(f), grounded = f.y <= gy;
     // sans adversaire à portée, on se tourne dans le sens de la marche
-    const toOpp = opp ? atan2(opp.x - f.x, opp.z - f.z) : (moving ? atan2(mx, mz) : f.yaw);
-    const dOpp = opp ? hypot(opp.x - f.x, opp.z - f.z) : (moving ? 1 : 0);
+    // visée libre (arme à distance) : on fait face à la visée et on tire toujours (pas de coup d'arc au contact)
+    const aimed = f.arch && inp.aim > 0 && canAct, aimY = aimed ? aimYaw(inp.aim) : 0;
+    const toOpp = aimed ? aimY : opp ? atan2(opp.x - f.x, opp.z - f.z) : (moving ? atan2(mx, mz) : f.yaw);
+    const dOpp = aimed ? 9 : opp ? hypot(opp.x - f.x, opp.z - f.z) : (moving ? 1 : 0);
     const ffx = fx(f), ffz = fz(f);
     // verrouillage : on fait toujours face à l'adversaire, sauf pendant un coup déjà lancé
     // (coup préparé : il vise pendant la préparation, puis sa direction se fige 0,25 s avant de se lancer)
@@ -848,7 +868,7 @@ export class Sim {
         const t = f.stateT, k = exp(-dt * 12);
         f.vx *= k; f.vz *= k;
         const S = shotOf(f);
-        if (!f.hitDone && t >= S.rel) { f.hitDone = true; if (wpnOf(f).summon) this.summon(f); else this.fire(f, opp); }
+        if (!f.hitDone && t >= S.rel) { f.hitDone = true; if (aimed) f.yaw = aimY; if (wpnOf(f).summon) this.summon(f); else this.fire(f, opp); }
         if (canAct && t > S.chain && !wpnOf(f).summon && this.take(i, 'atk') && this.spend(f, STA.atk)) { this.startShot(f); break; }
         if (canAct && t > S.rel && this.take(i, 'roll') && this.spend(f, rollCost(f))) { this.startRoll(f, mx, mz); break; }
         if (t >= S.dur) this.toIdle(f);
@@ -895,7 +915,7 @@ export class Sim {
           if (!f.airAtk && f.arch && this.take(i, 'atk') && this.spend(f, STA.atk)) {
             // tir en plein saut (airAtkT hors de la fenêtre de coup : pas de coup au corps à corps)
             f.airAtk = true; f.airAtkT = 9;
-            if (opp) f.yaw = toOpp;
+            if (opp || aimed) f.yaw = toOpp;
             this.play(f, wpnOf(f).fire ? 'holding-right-shoot' : 'holding-both-shoot', { loop: false, restart: true, ts: 1.6, fade: 0.04 });
             this.fire(f, opp);
           } else if (!f.airAtk && this.take(i, 'atk') && this.spend(f, STA.atk)) {

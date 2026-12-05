@@ -78,6 +78,23 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   Les entrées passent par `step(entrée0, entrée1)` (objets ramassés en marchant dessus : rien à transmettre) pour le rollback.
 - Toute nouvelle règle de jeu va dans la sim (sinon désynchronisation en ligne) et se teste dans `tests/`.
 
+## Entrées : souris, manettes, visée libre
+- Entrée de la sim : `{ mx, mz, blk, press, aim }`. `aim` = 0 (visée automatique) ou `aimOf(yaw)` (1 à `AIM_N` = 256,
+  `aimYaw` pour revenir à l'angle) ; rollback.js l'emballe dans le 3e nombre (`<< 7`, après les 6 bits de `press`) ;
+  coop.js : l'invité l'envoie dans `ci` (`aim`), l'hôte la garde dans `guestHold.aim`.
+  Sim : avec `aim` et une arme à distance (`f.arch`), le héros fait face à la visée, tire toujours (pas de coup d'arc
+  au contact), le tir part dans cette direction ; la hauteur suit l'ennemi du cône (`aimFoe`, `AIM_CONE`).
+  Les armes de corps à corps ignorent `aim`. Tests : `tests/visee.test.js`.
+- game.js : souris (`mouse`, `mouseHero()` = premier héros local, `mouseAimOf` : rayon caméra → plan à hauteur de tir) ;
+  réglage « Visée » (`aimMode` 'libre' / 'auto' = visée automatique d'origine, localStorage `spartiate-visee`, boutons
+  `#aimBtn` de la barre d'outils du menu et `#pauseAimBtn` ; en 'auto' ni souris ni stick ne visent) ; la visée à la souris
+  s'active en bougeant la souris en jeu (curseur en croix, `reticle` au sol pour l'arc/le sceptre) et s'arrête à une
+  attaque au clavier ou à la manette ; clic gauche = attaque, clic droit = bloquer.
+  Manettes (`padsPoll` à chaque image, même en pause ; `PAD_PRESS`, `padState` par héros lu par `readMoveInput`) :
+  stick gauche/croix bouger, stick droit viser, A saut, B roulade, X/RT attaque, Y briser, RB parer, LB sort, LT bloquer,
+  Start pause. À deux sur une machine : 1 manette = J2, 2 manettes = J1 et J2. Écrans (`OVERLAYS`, menu : `padUi`,
+  `padStep` = navigation spatiale, classe `.padfocus`, B = retour). Scénario navigateur : `browser-test.mjs visee`.
+
 ## Donjon : points clés
 - **Salle d'armes** (`startHub`, phase `'hub'`, salle 0) : on change de héros en marchant sur des
   dalles (`HUB_PADS`, `hubPads`) devant les statues (mur x = -R). Les choix sont retenus dans

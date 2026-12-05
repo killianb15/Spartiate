@@ -15,7 +15,7 @@
 //  - Chaque session porte un identifiant unique `sid` : tout paquet périmé d'une
 //    partie précédente est ignoré.
 // =====================================================================
-import { DT, NEUTRAL, PRESS, WEAPONS } from './sim.js';
+import { DT, NEUTRAL, PRESS, WEAPONS, AIM_N } from './sim.js';
 import { FIRST_HERO, HEROES, WEAPON_IDS, shopInput, mapInput, eventInput } from './dungeon.js';
 import { clamp, lerpAng, hypot } from './dmath.js';
 import { sanitizeMap } from './map.js';
@@ -153,7 +153,7 @@ export class CoopHost {
     this.out = [];              // événements locaux à jouer chez l'hôte
     this.evId = 0;              // identifiant monotone d'événement
     this.evBuf = [];            // [[id, ev], ...] en attente d'acquittement invité
-    this.guestHold = { mx: 0, mz: 0, blk: false };
+    this.guestHold = { mx: 0, mz: 0, blk: false, aim: 0 };   // aim : visée libre (sim.js), 0 = automatique
     this.guestActSeq = 0;       // dernier seq d'action consommé de l'invité
     this.guestActs = [];        // actions en attente à injecter dans DungeonSim
     this.guestRoomAck = -1;     // dernier roomVer confirmé par l'invité
@@ -189,6 +189,7 @@ export class CoopHost {
       this.guestHold.mx = clampI(m.mx);
       this.guestHold.mz = clampI(m.mz);
       this.guestHold.blk = !!m.blk;
+      this.guestHold.aim = Number.isInteger(m.aim) && m.aim >= 0 && m.aim <= AIM_N ? m.aim : 0;
       if (Number.isInteger(m.rAck)) this.guestRoomAck = Math.max(this.guestRoomAck, m.rAck);
       if (Number.isInteger(m.mAck)) this.guestMapAck = Math.max(this.guestMapAck, m.mAck);
       if (Number.isInteger(m.eAck)) {
@@ -213,9 +214,9 @@ export class CoopHost {
       if (a.map >= 0 && g.phase === 'map') return mapInput(a.map);
       if (a.evt >= 0 && g.phase === 'event') return eventInput(a.evt);
       if (a.shop >= 0 && g.phase === 'hub') return shopInput(a.shop);
-      return { mx: this.guestHold.mx, mz: this.guestHold.mz, blk: this.guestHold.blk, press: a.press };
+      return { mx: this.guestHold.mx, mz: this.guestHold.mz, blk: this.guestHold.blk, press: a.press, aim: this.guestHold.aim };
     }
-    return { mx: this.guestHold.mx, mz: this.guestHold.mz, blk: this.guestHold.blk, press: 0 };
+    return { mx: this.guestHold.mx, mz: this.guestHold.mz, blk: this.guestHold.blk, press: 0, aim: this.guestHold.aim };
   }
 
   // Avance la simulation d'une image (1/60 s) et diffuse l'état si nécessaire
@@ -303,7 +304,7 @@ export class CoopGuest {
     this.out = [];
     this.lastPing = 0;
     this.lastSend = -99;
-    this.lastHold = { mx: 0, mz: 0, blk: false };
+    this.lastHold = { mx: 0, mz: 0, blk: false, aim: 0 };
     this.stats = { ping: 0, sent: 0, recv: 0, lastRecv: now(), stalled: false };
 
     // Façade compatible avec DungeonSim pour l'affichage (game.js)
@@ -394,17 +395,18 @@ export class CoopGuest {
   tick(inp = NEUTRAL, { shop = -1, map = -1, evt = -1 } = {}) {
     this.tickN++;
     const mx = clampI(inp.mx), mz = clampI(inp.mz), blk = !!inp.blk, press = (inp.press | 0) & 63;
+    const aim = (inp.aim | 0) >= 0 && (inp.aim | 0) <= AIM_N ? inp.aim | 0 : 0;
     const hasAct = press !== 0 || shop >= 0 || map >= 0 || evt >= 0;
     if (hasAct) {
       this.actQueue.push([++this.actSeq, press, shop, map, evt]);
       if (this.actQueue.length > MAX_ACTS) this.actQueue.shift();
     }
-    const changed = hasAct || mx !== this.lastHold.mx || mz !== this.lastHold.mz || blk !== this.lastHold.blk;
-    this.lastHold.mx = mx; this.lastHold.mz = mz; this.lastHold.blk = blk;
+    const changed = hasAct || mx !== this.lastHold.mx || mz !== this.lastHold.mz || blk !== this.lastHold.blk || aim !== this.lastHold.aim;
+    this.lastHold.mx = mx; this.lastHold.mz = mz; this.lastHold.blk = blk; this.lastHold.aim = aim;
     // envoi immédiat dès qu'une touche change ou qu'une action est en attente, sinon maintien à 20 Hz
     if (changed || this.actQueue.length > 0 || this.tickN - this.lastSend >= 3) {
       this.lastSend = this.tickN;
-      const msg = { t: 'ci', sid: this.sid, mx, mz, blk, rAck: this.roomVer, mAck: this.mapVer, eAck: this.lastEvId };
+      const msg = { t: 'ci', sid: this.sid, mx, mz, blk, aim, rAck: this.roomVer, mAck: this.mapVer, eAck: this.lastEvId };
       if (this.actQueue.length) msg.acts = this.actQueue;
       // shop/map/evt sont envoyés en fiable pour ne jamais rater un clic de menu
       this.send(msg, shop >= 0 || map >= 0 || evt >= 0);

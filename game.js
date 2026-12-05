@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
-import { Sim, DT, PRESS, NEUTRAL, quant, ATK, BRK, ROLL, STA, SHOT, FIRE, CAST, WEAPONS, SPELLS, SPELL_IDS, spellOf, defaultWeapon, windupOf } from './sim.js';
+import { Sim, DT, PRESS, NEUTRAL, quant, aimOf, ATK, BRK, ROLL, STA, SHOT, FIRE, CAST, WEAPONS, SPELLS, SPELL_IDS, spellOf, defaultWeapon, windupOf } from './sim.js';
 const AR = 'assets/archer/';
 import { AI } from './ai.js';
 import { Rollback } from './rollback.js';
@@ -2557,10 +2557,14 @@ function controlsHTML(mode, compact) {
       `<b>Attaquer</b> ${one('atk')} · <b>Bloquer</b> ${one('blk')} (maintenir) · <b>Parer</b> ${one('par')} · <b>Briser la garde</b> ${one('brk')}`,
     ];
     if (!compact) rows.push(`<span>(ou ${['atk', 'blk', 'par', 'brk', 'roll', 'spell'].map((act) => kb(key1(a, act))).join(' ')} de la main gauche)</span>`);
+    rows.push(aimMode === 'libre' ? `<b>Souris</b> viser (arc, sceptre : le tir part vers la souris) · clic gauche attaquer · clic droit bloquer`
+      : `<b>Souris</b> clic gauche attaquer · clic droit bloquer · visée automatique sur l'ennemi le plus proche`);
+    if (!compact) rows.push(`<b>Manette</b> stick gauche bouger · ${aimMode === 'libre' ? 'stick droit viser · ' : ''}<kbd>A</kbd> sauter · <kbd>X</kbd>/<kbd>RT</kbd> attaquer · <kbd>B</kbd> roulade · <kbd>Y</kbd> briser · <kbd>RB</kbd> parer · <kbd>LB</kbd> sort · <kbd>LT</kbd> bloquer · <kbd>Start</kbd> pause`);
     return rows.map((r) => `<div class="row">${r}</div>`).join('');
   }
   const p = (s, n) => `<b style="color:${n ? '#a8d4ff' : '#ffb3a8'}">J${n + 1}</b> ${['u', 'l', 'd', 'r'].map((act) => kb(key1(s, act))).join('')} saut ${kb(key1(s, 'jump'))} · att. ${kb(key1(s, 'atk'))} · bloc ${kb(key1(s, 'blk'))} · parer ${kb(key1(s, 'par'))} · briser ${kb(key1(s, 'brk'))} · roulade ${kb(key1(s, 'roll'))} · sort ${kb(key1(s, 'spell'))}`;
-  return `<div class="row">${p(a, 0)}</div><div class="row">${p(b, 1)}</div>`;
+  return `<div class="row">${p(a, 0)}</div><div class="row">${p(b, 1)}</div>`
+    + (compact ? '' : `<div class="row"><span>Souris pour J1 (viser, clic gauche attaquer, clic droit bloquer) · une manette joue J2, deux manettes J1 et J2</span></div>`);
 }
 
 addEventListener('keydown', (e) => {
@@ -2597,7 +2601,10 @@ addEventListener('keydown', (e) => {
   if (e.repeat) return;
   down.add(e.code);
   const b = bindings.get(e.code);
-  if (b && !game.paused) for (const [pl, act] of b) { if (act in PRESS) pending[pl] |= PRESS[act]; else tapped[pl].add(act); }
+  if (b && !game.paused) for (const [pl, act] of b) {
+    if (act in PRESS) pending[pl] |= PRESS[act]; else tapped[pl].add(act);
+    if (act === 'atk' && pl === mouseHero()) setMouseAim(false);    // attaque au clavier : visée automatique
+  }
 });
 addEventListener('keyup', (e) => down.delete(e.code));
 // F2 : panneau de débogage du donjon (hors ligne)
@@ -2619,13 +2626,19 @@ function readMoveInput(pl, consume = true) {
   if (consume) tapped[pl].clear();
   const rx = Math.cos(camAng), rz = -Math.sin(camAng);   // droite de l'écran
   const fx = -Math.sin(camAng), fz = -Math.cos(camAng);  // vers le fond de l'écran
-  const hh = (h.r ? 1 : 0) - (h.l ? 1 : 0), v = (h.u ? 1 : 0) - (h.d ? 1 : 0);
+  const pad = padState[pl] ?? padState[0];
+  const hh = (h.r ? 1 : 0) - (h.l ? 1 : 0) + pad.x, v = (h.u ? 1 : 0) - (h.d ? 1 : 0) - pad.y;
   let mx = rx * hh + fx * v, mz = rz * hh + fz * v;
   const n = Math.hypot(mx, mz);
   if (n > 1) { mx /= n; mz /= n; }
   const press = pending[pl];
   if (consume) pending[pl] = 0;
-  return { mx: quant(mx), mz: quant(mz), blk: !!h.blk, press };
+  // visée libre : stick droit de la manette, sinon la souris (joueur de la souris seulement)
+  let aim = 0;
+  if (!freeAim()) aim = 0;
+  else if (Math.hypot(pad.ax, pad.ay) > 0.4) aim = aimOf(Math.atan2(rx * pad.ax - fx * pad.ay, rz * pad.ax - fz * pad.ay));
+  else if (pl === mouseHero() && mouse.aim) aim = mouseAimOf(pl);
+  return { mx: quant(mx), mz: quant(mz), blk: !!h.blk || pad.blk || (pl === mouseHero() && mouse.blk), press, aim };
 }
 function localInput(pl, consume = true) {
   if (isDungeon() && sim.g.phase === 'map' && mapReq[pl] >= 0) { const n = mapReq[pl]; if (consume) { mapReq[pl] = -1; pending[pl] = 0; } return mapInput(n); }
@@ -2633,6 +2646,181 @@ function localInput(pl, consume = true) {
   if (isDungeon() && sim.g.phase === 'hub' && shopReq[pl] >= 0) { const n = shopReq[pl]; if (consume) { shopReq[pl] = -1; pending[pl] = 0; } return shopInput(n); }
   return readMoveInput(pl, consume);
 }
+
+// =====================================================================
+//  Souris : viser (armes à distance : la flèche part là où pointe la souris), clic gauche = attaquer,
+//  clic droit = bloquer. La visée à la souris s'active quand on bouge la souris en jeu, et s'arrête
+//  quand on attaque au clavier ou à la manette (retour au verrouillage automatique sur l'ennemi).
+// =====================================================================
+const mouse = { x: 0, y: 0, aim: false, blk: false };
+// réglage « Visée » (menu et pause) : 'libre' = souris / stick droit, 'auto' = visée automatique sur l'ennemi le plus
+// proche (le mode d'origine ; les clics attaquent et bloquent quand même)
+let aimMode = 'libre';
+try { if (localStorage.getItem('spartiate-visee') === 'auto') aimMode = 'auto'; } catch (e) { /* stockage indisponible */ }
+const freeAim = () => aimMode === 'libre';
+const AIM_LABEL = { libre: 'Visée : souris / stick', auto: 'Visée : automatique' };
+const AIM_SHORT = { libre: 'Visée libre', auto: 'Visée auto' };   // bouton de la barre d'outils du menu
+const aimLabels = () => { setTxt('aimBtnLbl', AIM_SHORT[aimMode]); setTxt('pauseAimBtnLbl', AIM_LABEL[aimMode]); };
+function setAimMode(m) {
+  aimMode = m;
+  try { localStorage.setItem('spartiate-visee', m); } catch (e) { /* ignoré */ }
+  if (m === 'auto') setMouseAim(false);
+  aimLabels();
+  if (match) $('help').innerHTML = controlsHTML(match.mode, true);
+  refreshMenu();
+}
+const aimRay = new THREE.Raycaster(), aimNdc = new THREE.Vector2(), aimPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), aimPt = new THREE.Vector3();
+// héros des joueurs de cette machine (arène comprise) ; le premier a la souris
+function inputHeroes() {
+  if (isDungeon()) return localHeroes();
+  if (match?.mode === 'online') return [net.me ?? 0];
+  return match?.mode === 'duo' ? [0, 1] : [0];
+}
+function mouseHero() { return inputHeroes()[0] ?? 0; }
+const OVERLAYS = ['keysOv', 'guideOv', 'pause', 'result', 'mapOv', 'eventOv'];
+const playing = () => !game.loading && !game.paused && !['menu', 'loading', 'map', 'event'].includes(game.phase) && OVERLAYS.every((id) => $(id).classList.contains('hidden'));
+function setMouseAim(on) {
+  if (mouse.aim === on) return;
+  mouse.aim = on;
+  renderer.domElement.style.cursor = on ? 'crosshair' : '';
+}
+// point visé : sous la souris, à hauteur de tir du héros pl (on vise le corps des ennemis)
+function mouseTarget(pl) {
+  const f = sim.f[pl];
+  if (!f) return null;
+  aimNdc.set(mouse.x / innerWidth * 2 - 1, -(mouse.y / innerHeight) * 2 + 1);
+  aimRay.setFromCamera(aimNdc, camera);
+  aimPlane.constant = -(f.y + 1);
+  return aimRay.ray.intersectPlane(aimPlane, aimPt);
+}
+function mouseAimOf(pl) {
+  const f = sim.f[pl], p = mouseTarget(pl);
+  if (!p || Math.hypot(p.x - f.x, p.z - f.z) < 0.2) return 0;
+  return aimOf(Math.atan2(p.x - f.x, p.z - f.z));
+}
+{
+  const cv = renderer.domElement;
+  cv.addEventListener('pointermove', (e) => {
+    mouse.x = e.clientX; mouse.y = e.clientY;
+    if (playing() && freeAim() && (Math.abs(e.movementX) + Math.abs(e.movementY) > 2)) setMouseAim(true);
+  });
+  cv.addEventListener('pointerdown', (e) => {
+    mouse.x = e.clientX; mouse.y = e.clientY;
+    if (!playing() || (dbg.open && dbg.tp)) return;
+    const pl = mouseHero();
+    if (e.button === 0) { if (freeAim()) setMouseAim(true); pending[pl] |= PRESS.atk; }
+    else if (e.button === 2) mouse.blk = true;
+  });
+  addEventListener('pointerup', (e) => { if (e.button === 2) mouse.blk = false; });
+  addEventListener('blur', () => { mouse.blk = false; });
+  cv.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+// réticule au sol sous le point visé (armes à distance), hors de world : jamais libéré
+const reticle = new THREE.Group();
+{
+  const mat = new THREE.MeshBasicMaterial({ color: 0xffe2a0, transparent: true, opacity: 0.85, depthTest: false, depthWrite: false });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.26, 0.34, 32), mat);
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), mat);
+  for (const m of [ring, dot]) { m.rotation.x = -Math.PI / 2; m.renderOrder = 10; reticle.add(m); }
+  reticle.visible = false;
+  scene.add(reticle);
+}
+function reticleSync(t) {
+  const pl = mouseHero(), f = sim.f[pl];
+  const on = mouse.aim && playing() && !!f && f.arch && f.state !== 'dead' && !(padState[pl].ax || padState[pl].ay);
+  reticle.visible = on;
+  if (!on) return;
+  const p = mouseTarget(pl);
+  if (!p) { reticle.visible = false; return; }
+  reticle.position.set(p.x, f.y + 0.04, p.z);
+  reticle.children[0].scale.setScalar(1 + 0.08 * Math.sin(t * 6));
+}
+
+// =====================================================================
+//  Manettes (Gamepad API, disposition « standard ») : stick gauche ou croix = bouger, stick droit = viser,
+//  A saut, B roulade, X / RT attaque, Y briser la garde, RB parer, LB sort, LT bloquer, Start pause.
+//  Seul ou en ligne : toutes les manettes jouent le héros local. À deux sur une machine : une seule manette
+//  joue le J2 (le J1 garde clavier et souris), deux manettes jouent J1 et J2.
+//  Dans les menus (et carte, événements) : croix ou stick pour se déplacer entre les boutons, A pour valider,
+//  B pour revenir.
+// =====================================================================
+const PAD_PRESS = { 0: 'jump', 1: 'roll', 2: 'atk', 3: 'brk', 4: 'spell', 5: 'par', 7: 'atk' };
+const PAD_DEAD = 0.25;
+const padState = [0, 1, 2, 3].map(() => ({ x: 0, y: 0, ax: 0, ay: 0, blk: false }));
+const padPrev = new Map();    // index de la manette -> boutons de l'image précédente
+let padNavT = 0;
+const padHeld = [];   // direction déjà tenue à l'image précédente (par manette)
+const dz = (v) => (Math.abs(v) < PAD_DEAD ? 0 : (v - Math.sign(v) * PAD_DEAD) / (1 - PAD_DEAD));
+function padsPoll(dt) {
+  for (const st of padState) { st.x = st.y = st.ax = st.ay = 0; st.blk = false; }
+  const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter((g) => g && g.connected) : [];
+  if (!pads.length) return;
+  const heroes = inputHeroes();
+  padNavT -= dt;
+  pads.forEach((g, k) => {
+    const b = g.buttons.map((x) => x.pressed || x.value > 0.5), prev = padPrev.get(g.index) ?? [];
+    padPrev.set(g.index, b);
+    const hit = (n) => b[n] && !prev[n];
+    const pl = heroes.length > 1 ? (pads.length === 1 ? heroes[1] : heroes[k]) : heroes[0];
+    if (hit(9)) { if (game.paused || playing() || game.phase === 'hub') togglePause(); return; }
+    const lx = dz(g.axes[0] ?? 0) + (b[15] ? 1 : 0) - (b[14] ? 1 : 0), ly = dz(g.axes[1] ?? 0) + (b[13] ? 1 : 0) - (b[12] ? 1 : 0);
+    if (padUi(g, k, b, hit, lx, ly, pl)) return;
+    if (pl === undefined || !playing()) return;
+    const st = padState[pl];
+    st.x = Math.max(-1, Math.min(1, lx)); st.y = Math.max(-1, Math.min(1, ly));
+    st.ax = dz(g.axes[2] ?? 0); st.ay = dz(g.axes[3] ?? 0);
+    st.blk = b[6];
+    for (const n in PAD_PRESS) if (hit(+n)) {
+      pending[pl] |= PRESS[PAD_PRESS[n]];
+      if (pl === mouseHero()) setMouseAim(false);
+    }
+  });
+}
+// boutons de l'écran affiché par-dessus le jeu (ou null : on joue)
+function padScreen() {
+  for (const id of OVERLAYS) if (!$(id).classList.contains('hidden')) return $(id);
+  if (game.phase === 'menu' && !$('menu').classList.contains('hidden')) return $('menu');
+  return null;
+}
+function padUi(g, k, b, hit, lx, ly, pl) {
+  const dir = hit(12) || hit(13) || hit(14) || hit(15) || (padNavT <= 0 && Math.hypot(lx, ly) > 0.6);
+  const scr = padScreen();
+  if (!scr) return false;
+  const all = [...scr.querySelectorAll('button, input, select')].filter((x) => !x.disabled && x.offsetParent !== null && !x.closest('.hidden') && x.dataset.avail !== '0');
+  if (!all.length) return true;
+  let cur = all.find((x) => x.classList.contains('padfocus'));
+  if (!cur) cur = all.find((x) => x.matches('#go, #resumeBtn, #againBtn, #kDone, [data-avail="1"]')) ?? all[0];
+  // un appui déplace une fois ; tenu, la répétition commence après 0,4 s
+  const edge = hit(12) || hit(13) || hit(14) || hit(15) || (Math.hypot(lx, ly) > 0.6 && !padHeld[k]);
+  padHeld[k] = Math.hypot(lx, ly) > 0.6;
+  if (dir && Math.hypot(lx, ly) > 0.5) { padNavT = edge ? 0.4 : 0.15; cur = padStep(all, cur, lx, ly) ?? cur; }
+  all.forEach((x) => x.classList.toggle('padfocus', x === cur));
+  if (dir) cur.scrollIntoView({ block: 'nearest' });
+  if (hit(0)) { if (cur instanceof HTMLInputElement) cur.focus(); else cur.click(); }
+  if (hit(1)) {
+    if (game.paused) togglePause();
+    else if (scr.id === 'keysOv') $('kDone').click();
+    else if (scr.id === 'guideOv') scr.classList.add('hidden');
+  }
+  return true;
+}
+// bouton le plus proche dans la direction (lx, ly) (écran : y vers le bas)
+function padStep(all, cur, lx, ly) {
+  const c = (x) => { const r = x.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+  const [cx, cy] = c(cur), n = Math.hypot(lx, ly), ux = lx / n, uy = ly / n;
+  let best = null, bs = 1e9;
+  for (const x of all) {
+    if (x === cur) continue;
+    const [px, py] = c(x), dx = px - cx, dy = py - cy, along = dx * ux + dy * uy;
+    if (along < 4) continue;
+    const score = along + 2.5 * Math.abs(dx * uy - dy * ux);
+    if (score < bs) { bs = score; best = x; }
+  }
+  // rien dans cette direction (boutons en ligne) : suivant (bas, droite) ou précédent (haut, gauche)
+  if (!best) best = all[(all.indexOf(cur) + (ux + uy > 0 ? 1 : all.length - 1)) % all.length];
+  return best;
+}
+addEventListener('gamepadconnected', (e) => console.info('Manette connectée :', e.gamepad.id));
 
 // =====================================================================
 //  Déroulement du match
@@ -2965,6 +3153,7 @@ function frame(now) {
   const rdt = Math.min(0.05, raw);
   last = now;
   if (game.phase === 'loading') return;
+  padsPoll(rdt);
   // en pause hors ligne : inutile de recalculer la 3D 60 à 144 fois par seconde pour une image figée
   const frozen = game.paused && !net.live;
   if (frozen) {
@@ -3038,6 +3227,7 @@ function step(rdt) {
   }
   updateBolts(rdt);
   for (let i = 0; i < updaters.length; i++) updaters[i](rdt, clockT);
+  reticleSync(clockT);
   updateParticles(rdt);
   updateRings(rdt);
   if (flashV > 0) flashV = Math.max(0, flashV - rdt * 3);
@@ -5127,6 +5317,8 @@ function setupMenu() {
   $('kReset').onclick = () => { KEYSETS = cloneKeys(DEFAULT_KEYSETS); keysChanged('Touches par défaut rétablies.'); };
   const toggleSound = () => { soundOn = !soundOn; syncSoundUi(); };
   $('soundBtn').onclick = toggleSound;
+  aimLabels();
+  for (const id of ['aimBtn', 'pauseAimBtn']) $(id).onclick = () => setAimMode(freeAim() ? 'auto' : 'libre');
   if ($('pauseSoundBtn')) $('pauseSoundBtn').onclick = toggleSound;
   syncSoundUi();
 
@@ -6010,5 +6202,5 @@ setInterval(() => { if (dbg.msgT > 0) dbg.msgT -= 0.25; dbgRefresh(); }, 250);
 
 // Accès de débogage et de test (uniquement avec ?debug dans l'adresse)
 if (new URLSearchParams(location.search).has('debug')) {
-  window.__game = { get sim() { return sim; }, get rb() { return rb; }, get coop() { return coop; }, get net() { return net; }, game, cfg, get F() { return F; }, startMatch, netStart, startDungeon };
+  window.__game = { get sim() { return sim; }, get rb() { return rb; }, get coop() { return coop; }, get net() { return net; }, game, cfg, get F() { return F; }, startMatch, netStart, startDungeon, reticle };
 }
