@@ -238,6 +238,15 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   ≈ 2600, contre une centaine pour un mur Kenney) : la forge dépasse 180 000 triangles. À simplifier dans
   tools/blender/biomes.py.
 
+## Petites animations de l'affichage (game.js, déduites de l'état : rien à défaire en ligne)
+- `FighterView.motion` : ressort d'écrasement/étirement (`sq`, échelle du modèle autour des pieds) au saut et à
+  l'atterrissage (+ poussière `DUST`), inclinaison dans la course (`lean`), poussière de pas ; ennemi vaincu du
+  donjon (camp 1) : étendu 1,4 s puis s'enfonce dans le sol (`sink`) et disparaît dans une fumée.
+- Traînée de l'arme (`Trail`, `bladeOf` : pointe et milieu de la lame) pendant les coups (`this.sw` = poids de
+  `swingPose`), en temps de jeu (figée pendant les arrêts sur image).
+- HUD : `hpBar(n, pct)` (barre qui tremble quand elle baisse) ; `#vignette` (rouge pulsé quand le héros de ce joueur
+  est en danger, `vignetteSync`).
+
 ## Affichage des armes (game.js)
 - `heldWeapon(key, s, back)` : arme dans la main droite (repère du bras, direction `SWORD_DIR`).
 - Les animations Kenney font tourner le bras pendant la frappe : une arme fixe pointerait vers

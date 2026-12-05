@@ -790,6 +790,15 @@
     15% { opacity: 1; transform: translate3d(-50%, -50%, 0) scale(1.15); } 30% { transform: translate3d(-50%, -50%, 0) scale(1); }
     100% { opacity: 0; transform: translate3d(-50%, calc(-50% - 60px), 0); } }
 
+  /* barre qui encaisse un coup : petite secousse et éclair */
+  .bar.hit { animation: barHit .28s ease-out; }
+  @keyframes barHit { 0% { translate: 0 0; filter: brightness(2.2); } 25% { translate: -4px 1px; } 50% { translate: 3px -1px; }
+    75% { translate: -1px 0; } 100% { translate: 0 0; filter: none; } }
+  /* vignettage de l'écran (sous le HUD) ; rouge pulsé quand ton héros est en danger */
+  #vignette { position: fixed; inset: 0; pointer-events: none; z-index: 4;
+    background: radial-gradient(ellipse at center, transparent 58%, rgba(10,4,2,.38) 100%); transition: background .4s; }
+  #vignette.low { background: radial-gradient(ellipse at center, transparent 50%, rgba(150,10,0,.42) 100%); animation: vigLow 1s ease-in-out infinite alternate; }
+  @keyframes vigLow { from { opacity: .65; } to { opacity: 1; } }
   #fade, #flash { position: fixed; inset: 0; pointer-events: none; z-index: 9; opacity: 0; will-change: opacity; }
   #fade { background: #0a0604; transition: opacity .3s; }
   #fade.on { opacity: 1; }
@@ -1750,6 +1759,7 @@
 </div>
 <div id="pops"></div>
 <div id="flash"></div>
+<div id="vignette"></div>
 <div id="fade"></div>
 
 <!-- Pause -->

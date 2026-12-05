@@ -1423,6 +1423,68 @@ const starGeo = new THREE.OctahedronGeometry(0.075);
 const starMat = new THREE.MeshBasicMaterial({ color: 0xffe14a, toneMapped: false });
 keep(ringFoot, shadowDiscGeo, shadowDiscMat, hpBgGeo, hpBgMat, starGeo, starMat);
 
+// ---------- Traînée de l'arme pendant un coup (affichage seulement) ----------
+// Ruban entre la pointe et le milieu de la lame, sur les dernières positions (TRAIL_N échantillons de moins de
+// TRAIL_LIFE s de temps de jeu : figée pendant les arrêts sur image, ralentie au ralenti). Mélange additif : la
+// couleur qui tend vers le noir s'efface.
+const TRAIL_N = 12, TRAIL_LIFE = 0.13;
+const trailMat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending,
+  depthWrite: false, side: THREE.DoubleSide, toneMapped: false });
+const trailIdx = [];
+for (let i = 0; i < TRAIL_N - 1; i++) { const a = i * 2; trailIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+keep(trailMat);
+class Trail {
+  constructor(color) {
+    this.col = new THREE.Color(color);
+    this.geo = new THREE.BufferGeometry();
+    this.pos = new Float32Array(TRAIL_N * 6);
+    this.cols = new Float32Array(TRAIL_N * 6);
+    this.geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+    this.geo.setAttribute('color', new THREE.BufferAttribute(this.cols, 3));
+    this.geo.setIndex(trailIdx);
+    this.mesh = new THREE.Mesh(this.geo, trailMat);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.mesh.renderOrder = 5;
+    scene.add(this.mesh);
+    this.pts = [];      // { tx, ty, tz, bx, by, bz, t }
+  }
+  // on : le coup est en cours (sinon la traînée s'éteint seule) ; tip, base : positions dans le monde
+  update(on, tip, base, T, w) {
+    if (on) this.pts.unshift({ tx: tip.x, ty: tip.y, tz: tip.z, bx: base.x, by: base.y, bz: base.z, t: T, w });
+    while (this.pts.length && (this.pts.length > TRAIL_N || T - this.pts[this.pts.length - 1].t > TRAIL_LIFE)) this.pts.pop();
+    const n = this.pts.length;
+    this.mesh.visible = n >= 2;
+    if (n < 2) return;
+    for (let i = 0; i < TRAIL_N; i++) {
+      const p = this.pts[Math.min(i, n - 1)], k = i < n ? Math.max(0, 1 - (T - p.t) / TRAIL_LIFE) * (1 - i / n) * p.w : 0;
+      this.pos.set([p.tx, p.ty, p.tz, p.bx, p.by, p.bz], i * 6);
+      const r = this.col.r * k, g = this.col.g * k, b = this.col.b * k;
+      this.cols.set([r, g, b, r * 0.15, g * 0.15, b * 0.15], i * 6);   // vive à la pointe, presque rien au milieu de la lame
+    }
+    this.geo.attributes.position.needsUpdate = true;
+    this.geo.attributes.color.needsUpdate = true;
+  }
+  dispose() { scene.remove(this.mesh); this.geo.dispose(); }
+}
+// pointe et milieu de l'arme dans son propre repère (d'après ses maillages)
+function bladeOf(obj) {
+  const box = new THREE.Box3(), b = new THREE.Box3(), inv = new THREE.Matrix4(), m = new THREE.Matrix4();
+  obj.updateWorldMatrix(true, true);
+  inv.copy(obj.matrixWorld).invert();
+  obj.traverse((o) => {
+    if (!o.isMesh) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    b.copy(o.geometry.boundingBox).applyMatrix4(m.multiplyMatrices(inv, o.matrixWorld));
+    box.union(b);
+  });
+  if (box.isEmpty()) return null;
+  const cx = (box.min.x + box.max.x) / 2, cz = (box.min.z + box.max.z) / 2;
+  return { tip: new THREE.Vector3(cx, box.max.y, cz), mid: new THREE.Vector3(cx, box.min.y + (box.max.y - box.min.y) * 0.5, cz) };
+}
+const DUST = [0xb9ab92, 0x9c8f7a, 0xd6cbb4];
+const vTip = new THREE.Vector3(), vBase = new THREE.Vector3();
+
 // Vue d'un combattant : modèle 3D, animations et effets visuels. Tout ce qui touche au
 // gameplay est dans sim.js ; ici on ne fait que LIRE l'état de la simulation (sf).
 // Armes tenues en main : épée (ou lance) dans la main droite, bouclier (ou arc) dans la gauche.
@@ -1654,10 +1716,19 @@ class FighterView {
     this.px = this.py = this.pz = 0;       // position à l'image de simulation précédente (interpolation)
     this.rx = this.ry = this.rz = 0;       // position affichée
     this.snapPos = true;
+    // petites animations de l'affichage : écrasement/étirement (ressort sq), inclinaison dans la course,
+    // pas dans la poussière, ennemi vaincu qui s'enfonce dans le sol (deadT)
+    this.baseS = this.model.scale.x;
+    this.sq = 0; this.sqV = 0; this.lean = 0; this.spd = 0; this.stepT = 0; this.air = false; this.lx = null; this.lz = 0; this.ly = 0; this.deadT = 0;
+    if (this.sword) {
+      this.blade = bladeOf(this.sword);
+      if (this.blade) this.trail = new Trail(idx ? 0xd8ecff : 0xfff1c8);
+    }
   }
   // retire la vue et libère ce qui lui est propre (matériaux clonés, squelette, barre de vie, anneau)
   dispose() {
     scene.remove(this.root, this.ring, this.blob);
+    this.trail?.dispose();
     this.mixer.stopAllAction();
     this.mixer.uncacheRoot(this.model);
     disposeTree(this.root); disposeTree(this.ring);
@@ -1721,6 +1792,8 @@ class FighterView {
     this.vyaw = sf.yaw;
     this.stars.visible = false;
     this.snapPos = true;
+    this.sq = this.sqV = this.lean = 0; this.lx = null; this.deadT = 0;
+    if (this.trail) this.trail.pts.length = 0;
     this.play('idle', { fade: 0 });
     this.mixer.update(rand(0, 1));
   }
@@ -1805,6 +1878,7 @@ class FighterView {
   // arme dans l'axe du coup (voir swingPose)
   swing(sf) {
     const w = swingPose(sf, this.wpn);
+    this.sw = w;
     this.sword.quaternion.copy(this.swordQ);
     this.sword.position.copy(this.swordP);
     if (w <= 0.001) return;
@@ -1828,6 +1902,51 @@ class FighterView {
     this.sword.position.lerp(v1, w);
   }
 
+  // mouvement vu à l'écran : écrasement à l'atterrissage, étirement au saut, inclinaison et poussière en
+  // courant, ennemi vaincu qui s'enfonce dans le sol (tout est déduit de l'état : rien à défaire en ligne)
+  motion(sf, dt, st) {
+    const gy = sim.groundY(sf), h = this.ry - gy;
+    if (this.lx === null) { this.lx = this.rx; this.lz = this.rz; this.ly = this.ry; this.air = h > 0.05; }
+    if (dt > 0) {
+      const v = Math.hypot(this.rx - this.lx, this.rz - this.lz) / dt, vy = (this.ry - this.ly) / dt;
+      this.spd += (Math.min(v, 12) - this.spd) * Math.min(1, dt * 10);
+      const air = h > 0.05;
+      if (air && !this.air && vy > 1) this.sq = -0.13;                       // départ du saut : étiré
+      if (!air && this.air && st !== 'dead') {                              // retombée : écrasé + poussière
+        this.sq = 0.2;
+        emit(this.rx, gy + 0.05, this.rz, 7, { color: DUST, speed: 1.8, up: 0.6, size: 0.07, life: 0.45, grav: 2, drag: 4, spread: 0.15 });
+      }
+      this.air = air;
+      // ressort amorti vers 0
+      this.sqV += (-this.sq * 260 - this.sqV * 15) * dt;
+      this.sq += this.sqV * dt;
+      // pas dans la poussière
+      const runs = !air && st !== 'roll' && st !== 'dead' && !sf.down && this.spd > 2.2;
+      if (runs) {
+        this.stepT += dt * this.spd;
+        if (this.stepT > 1.3) {
+          this.stepT = 0;
+          emit(this.rx, gy + 0.04, this.rz, 2, { color: DUST, speed: 0.6, up: 0.5, size: 0.055, life: 0.4, grav: 1.5, drag: 3, spread: 0.1 });
+        }
+      }
+    }
+    this.lx = this.rx; this.lz = this.rz; this.ly = this.ry;
+    const want = st === 'dead' || sf.down || st === 'roll' ? 0 : Math.min(1, this.spd / 6) * 0.13;
+    this.lean += (want - this.lean) * Math.min(1, dt * 8);
+    const k = clamp(this.sq, -0.3, 0.3);
+    this.model.scale.set(this.baseS * (1 + k * 0.5), this.baseS * (1 - k), this.baseS * (1 + k * 0.5));
+    // ennemi vaincu (donjon) : il reste étendu un instant, puis s'enfonce dans le sol et disparaît dans une fumée
+    this.sink = 0;
+    if (st === 'dead' && isDungeon() && sf.team === 1) {
+      const was = this.deadT;
+      this.deadT += dt;
+      const t = this.deadT - 1.4;
+      if (t > 0) this.sink = Math.min(1, t / 0.9) ** 2 * 0.9;
+      if (was <= 1.4 && this.deadT > 1.4) emit(this.rx, gy + 0.3, this.rz, 10 * (sf.size ?? 1), { color: [0x6a5f70, 0x8a8090, 0x3e3844], speed: 1, up: 1.4, size: 0.12 * (sf.size ?? 1), life: 0.9, grav: -0.6, drag: 2, spread: 0.3 * (sf.size ?? 1) });
+      this.root.visible = t < 0.9;
+    } else if (this.deadT) { this.deadT = 0; this.root.visible = true; }
+  }
+
   pose(sf, dt, T) {
     const st = sf.state;
     const wantB = (st === 'block' || st === 'parry') ? 1 : 0;
@@ -1841,8 +1960,9 @@ class FighterView {
     this.model.rotation.z = st === 'stun' ? Math.sin(T * 7) * 0.1 : 0;
     // à terre (à deux) : penché en avant, à quatre pattes, en attendant d'être relevé
     this.downK += ((sf.down ? 1 : 0) - this.downK) * Math.min(1, dt * 8);
-    this.model.rotation.x = this.downK * (0.95 + 0.04 * Math.sin(T * 3)) + (spDef?.id === 'dash' ? 0.32 : 0);
-    this.model.position.y = -0.65 - this.downK * 0.12;
+    this.motion(sf, dt, st);
+    this.model.rotation.x = this.downK * (0.95 + 0.04 * Math.sin(T * 3)) + (spDef?.id === 'dash' ? 0.32 : this.lean);
+    this.model.position.y = -0.65 - this.downK * 0.12 - this.sink;
     this.revive(sf);
     if (spDef) {
       if (spDef.id === 'overload') { this.flashCol.setRGB(0.45, 0.8, 1); this.flash = Math.max(this.flash, 0.4 + 0.35 * Math.sin(T * 40)); }
@@ -1863,6 +1983,12 @@ class FighterView {
     this.shield.quaternion.copy(q1.invert().multiply(q2));
     if (this.glove) { this.armR.getWorldQuaternion(q1); this.glove.quaternion.copy(q1.invert().multiply(q2)); }
     if (this.sword) this.swing(sf);
+    if (this.trail) {
+      this.tt = (this.tt ?? 0) + dt;
+      const on = this.sw > 0.35 && st !== 'dead' && this.root.visible && dt > 0;
+      if (on) { this.sword.updateWorldMatrix(true, false); vTip.copy(this.blade.tip).applyMatrix4(this.sword.matrixWorld); vBase.copy(this.blade.mid).applyMatrix4(this.sword.matrixWorld); }
+      this.trail.update(on, vTip, vBase, this.tt, Math.min(1, (this.sw - 0.35) / 0.4));
+    }
 
     this.flash = Math.max(0, this.flash - dt * 4);
     const sg = this.stGlow || 0;          // états (brûlure, gel…) : posé par statusPre
@@ -3062,14 +3188,13 @@ function updateSpellHud(f, n, showKey) {
   setCls('spb' + n, 'ready', ready);
 }
 function updateHud() {
+  vignetteSync();
   if (game.phase === 'menu' || !F.length) return;
   if (isDungeon()) { dungeonHud(); return; }
   sim.f.forEach((f, i) => {
     const n = i + 1;
     const hp = Math.max(0, f.hp);
-    setW('h' + n, hp);
-    setCls('h' + n, 'low', hp < 30);
-    setW('t' + n, hp);
+    hpBar(n, hp);
     setW('g' + n, Math.max(0, f.guard));
     setCls('g' + n, 'low', f.guard < 30);
     setW('s' + n, Math.max(0, f.sta));
@@ -4930,6 +5055,35 @@ function setTxt(id, v) { if (uiTxt[id] !== v) { uiTxt[id] = v; $(id).textContent
 // largeur (en %) et classe d'un élément du HUD, écrites seulement quand elles changent (à chaque image sinon,
 // le navigateur recalcule les styles de la page pour rien)
 const uiW = {}, uiC = {};
+// barre de vie n (pct) : remplissage, traînée, rouge quand bas, petite secousse quand elle baisse
+const uiHp = {};
+function hpBar(n, pct) {
+  const id = 'h' + n, was = uiHp[n];
+  uiHp[n] = pct;
+  setW(id, pct);
+  setCls(id, 'low', pct < 30);
+  setW('t' + n, pct);
+  if (was !== undefined && pct < was - 0.5) {
+    const bar = $(id).parentElement;
+    bar.classList.remove('hit');
+    void bar.offsetWidth;            // relance l'animation
+    bar.classList.add('hit');
+  }
+}
+// vignettage : rouge et pulsé quand le héros de ce joueur est en danger
+function vignetteSync() {
+  let low = false;
+  if (game.phase !== 'menu' && game.phase !== 'loading') {
+    if (isDungeon()) {
+      const h = localHeroes()[0], p = h !== undefined ? sim.f[h] : null;
+      low = !!p && (p.down > 0 || (p.state !== 'dead' && p.hp < p.maxHp * 0.25));
+    } else if (match && match.mode !== 'duo') {
+      const p = sim.f[net.live ? net.me : 0];
+      low = !!p && p.state !== 'dead' && p.hp < 25;
+    }
+  }
+  setCls('vignette', 'low', low);
+}
 function setW(id, pct) { const v = Math.round(pct * 10) / 10; if (uiW[id] !== v) { uiW[id] = v; $(id).style.width = v + '%'; } }
 function setCls(id, cls, on) { const k = id + '.' + cls; if (uiC[k] !== on) { uiC[k] = on; $(id).classList.toggle(cls, on); } }
 // objets d'un héros sous sa barre de sort (réécrits seulement quand ils changent)
@@ -4954,9 +5108,7 @@ function dungeonHud() {
     const p = sim.f[i];
     if (!p) continue;
     const n = i + 1, hp = Math.max(0, p.hp / p.maxHp * 100);
-    setW('h' + n, hp);
-    setCls('h' + n, 'low', hp < 30);
-    setW('t' + n, hp);
+    hpBar(n, hp);
     setW('g' + n, Math.max(0, p.guard));
     setCls('g' + n, 'low', p.guard < 30);
     setW('s' + n, Math.max(0, p.sta));
