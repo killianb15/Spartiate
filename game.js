@@ -5629,8 +5629,9 @@ async function setupAccount() {
     friendAct(b.dataset.act, b.dataset.name);
   };
   $('acTopList').onclick = (e) => {
-    const b = e.target.closest('button[data-tab]');
+    const b = e.target.closest('button[data-tab]'), o = e.target.closest('button[data-par]');
     if (b && compte.top) { compte.top.tab = b.dataset.tab; accountTopLoad(); }
+    if (o && compte.top) { compte.top.par = o.dataset.par; accountTopLoad(); }
   };
   compte.dispo = !!(await api('/api/etat')).data.comptes;
   if (compte.dispo && compte.jeton) {
@@ -5662,14 +5663,19 @@ async function accountLogout() {
 async function accountTop() {
   compte.defis = compte.amis = null;
   if (compte.top) { compte.top = null; accountRender(); return; }
-  compte.top = { tab: 'monde', monde: null, amis: null };
+  compte.top = { tab: 'monde', par: compte.topPar || 'salle', monde: null, amis: null };
   await accountTopLoad();
 }
+// par : 'salle' (meilleure salle atteinte) ou 'ennemis' (ennemis tués au total) ; les listes chargées sont gardées
+// par onglet et par ordre (clé `monde:salle`…)
 async function accountTopLoad() {
-  const t = compte.top, tab = t.tab;
-  const r = await api(tab === 'amis' ? '/api/classement/amis' : '/api/classement');
-  if (compte.top !== t) return;
-  if (r.ok) t[tab] = tab === 'amis' ? r.data.classement : r.data;
+  const t = compte.top, tab = t.tab, par = t.par, key = tab + ':' + par;
+  compte.topPar = par;
+  if (t[key]) { t[tab] = t[key]; accountRender(); return; }
+  t[tab] = null;
+  const r = await api((tab === 'amis' ? '/api/classement/amis' : '/api/classement') + '?par=' + par);
+  if (compte.top !== t || t.par !== par || t.tab !== tab) return;
+  if (r.ok) t[tab] = t[key] = tab === 'amis' ? r.data.classement : r.data;
   else if (r.status === 401) sessionLost();
   compte.msg = r.ok ? '' : r.data.erreur || 'Erreur.';
   accountRender();
@@ -5680,11 +5686,15 @@ const topRow = (x, rang = x.rang) => {
   const tip = [rang !== x.rang ? `${+x.rang}ᵉ au classement mondial` : '', wpn ? `meilleure partie : ${hero} · ${wpn}` : ''].filter(Boolean).join(' · ');
   return `<li data-r="${+rang}" class="r${+rang}${x.pseudo === myName() ? ' me' : ''}"${tip ? ` title="${esc(tip)}"` : ''}>`
     + `<span class="tn"><b>${esc(x.pseudo)}</b>${hero ? ` <span class="th">${esc(hero)}</span>` : ''}</span>`
-    + `<span class="ts">salle <b>${+x.record}</b> · ${+x.ennemis} ennemis</span></li>`;
+    + (compte.top?.par === 'ennemis'
+      ? `<span class="ts"><b>${+x.ennemis}</b> ennemi${+x.ennemis > 1 ? 's' : ''} · salle ${+x.record}</span></li>`
+      : `<span class="ts">salle <b>${+x.record}</b> · ${+x.ennemis} ennemis</span></li>`);
 };
 function topHTML(t) {
   const tabs = `<div class="netrow tabs"><button data-tab="monde"${t.tab === 'monde' ? ' class="accent"' : ''}>Monde</button>`
-    + `<button data-tab="amis"${t.tab === 'amis' ? ' class="accent"' : ''}>Amis</button></div>`;
+    + `<button data-tab="amis"${t.tab === 'amis' ? ' class="accent"' : ''}>Amis</button></div>`
+    + `<div class="netrow tabs par"><button data-par="salle"${t.par === 'salle' ? ' class="accent"' : ''}>Salle max</button>`
+    + `<button data-par="ennemis"${t.par === 'ennemis' ? ' class="accent"' : ''}>Ennemis tués</button></div>`;
   const d = t[t.tab];
   if (!d) return tabs + '<i>Chargement…</i>';
   if (t.tab === 'amis') {
@@ -5698,8 +5708,10 @@ function topHTML(t) {
   const list = Array.isArray(d.classement) ? d.classement : [];
   if (!list.length) return tabs + '<i>Personne au classement pour l’instant.</i>';
   const me = d.moi, inTop = me && list.some((x) => x.pseudo === me.pseudo);
-  return tabs + '<ol>' + list.map(topRow).join('') + (me && !inTop ? '<li class="gap">⋮</li>' + topRow(me) : '') + '</ol>'
-    + (compte.profil && !me ? '<i>Termine un donjon pour entrer au classement.</i>' : '');
+  const tot = +d.total || 0;
+  return tabs + '<ol>' + list.map((x) => topRow(x)).join('') + (me && !inTop ? '<li class="gap">⋮</li>' + topRow(me) : '') + '</ol>'
+    + (compte.profil && !me ? '<i>Termine un donjon pour entrer au classement.</i>' : '')
+    + (tot ? `<div class="topfoot">${tot} joueur${tot > 1 ? 's' : ''} classé${tot > 1 ? 's' : ''}${me ? ` · tu es <b>${+me.rang}<sup>${+me.rang === 1 ? 'er' : 'e'}</sup></b>` : ''}</div>` : '');
 }
 // Amis : ajouter (ou accepter), refuser / annuler / retirer ; le serveur renvoie la liste à jour
 async function accountFriends() {

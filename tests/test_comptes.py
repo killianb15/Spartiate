@@ -212,6 +212,37 @@ class ApiTest(unittest.TestCase):
         st, r = self.api('/api/classement/amis', jeton=a)
         self.assertEqual([x['pseudo'] for x in r['classement']], ['Achille'])
 
+    def test_classement_salle_et_ennemis(self):
+        # Achille descend loin, Ajax tue beaucoup, Hector entre les deux
+        jetons = {}
+        for pseudo, parties in [('Achille', [(20, 10)]), ('Ajax', [(6, 90), (5, 80)]), ('Hector', [(12, 60)])]:
+            jetons[pseudo] = self.inscrire(pseudo)
+            for salle, ennemis in parties:
+                self.assertEqual(self.api('/api/partie', {'salle': salle, 'ennemis': ennemis}, jeton=jetons[pseudo])[0], 200)
+        pseudos = lambda r: [p['pseudo'] for p in r['classement']]
+        st, r = self.api('/api/classement?par=salle')
+        self.assertEqual((st, r['par'], pseudos(r), r['total'], r['moi']), (200, 'salle', ['Achille', 'Hector', 'Ajax'], 3, None))
+        st, r = self.api('/api/classement?par=ennemis', jeton=jetons['Hector'])
+        self.assertEqual((r['par'], pseudos(r)), ('ennemis', ['Ajax', 'Hector', 'Achille']))
+        self.assertEqual(r['classement'][0]['ennemis'], 170, 'total de toutes ses parties')
+        self.assertEqual([x['rang'] for x in r['classement']], [1, 2, 3])
+        self.assertEqual((r['moi']['rang'], r['moi']['pseudo']), (2, 'Hector'))
+        # ordre inconnu : par salle (jamais la valeur reçue dans la requête SQL)
+        for q in ['?par=id', "?par=record%20ASC;--", '']:
+            st, r = self.api('/api/classement' + q)
+            self.assertEqual((st, r['par'], pseudos(r)[0]), (200, 'salle', 'Achille'), q)
+        # entre amis aussi
+        self.api('/api/amis/ajouter', {'pseudo': 'Ajax'}, jeton=jetons['Achille'])
+        self.api('/api/amis/ajouter', {'pseudo': 'Achille'}, jeton=jetons['Ajax'])
+        st, r = self.api('/api/classement/amis?par=ennemis', jeton=jetons['Achille'])
+        self.assertEqual((r['par'], pseudos(r)), ('ennemis', ['Ajax', 'Achille']))
+        self.assertEqual(pseudos(self.api('/api/classement/amis?par=salle', jeton=jetons['Achille'])[1]), ['Achille', 'Ajax'])
+        # au-delà des 10 premiers : le rang du joueur est quand même donné
+        for k in range(10):
+            self.api('/api/partie', {'salle': 30 + k, 'ennemis': 1}, jeton=self.inscrire(f'Hoplite{k}'))
+        st, r = self.api('/api/classement?par=salle', jeton=jetons['Ajax'])
+        self.assertEqual((len(r['classement']), r['total'], r['moi']['rang']), (10, 13, 13))
+
     def test_amis(self):
         a, b, c = self.inscrire('Achille'), self.inscrire('Hector'), self.inscrire('Patrocle')
         self.assertEqual(self.api('/api/amis')[0], 401)
@@ -306,7 +337,8 @@ class IsolementTest(unittest.TestCase):
         pass
 
     def test_base_sans_port_publie(self):
-        self.assertEqual(docker('port', 'db', '5432', check=False).stdout.strip(), '')
+        # aucun port publié : réponse vide, ou « :0 » selon la version de Docker
+        self.assertIn(docker('port', 'db', '5432', check=False).stdout.strip(), ('', ':0'))
         ids = docker('ps', '-q', 'db').stdout.split()
         self.assertEqual(len(ids), 1)
         info = json.loads(subprocess.run(['docker', 'inspect', ids[0]], capture_output=True, text=True, check=True).stdout)[0]
@@ -373,6 +405,11 @@ class RelaisTest(unittest.TestCase):
         j = r['jeton']
         self.assertEqual(self.api('/api/amis', jeton=j)[0], 200, 'routes des amis relayées')
         self.assertEqual(self.api('/api/classement/amis', jeton=j)[0], 200)
+        self.api('/api/partie', {'salle': 3, 'ennemis': 9}, jeton=j)
+        self.assertEqual(self.api('/api/classement?par=ennemis', jeton=j)[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement?x=1&par=ennemis')[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement/amis?par=ennemis', jeton=j)[1]['par'], 'ennemis')
+        self.assertEqual(self.api('/api/classement?par=autre')[1]['par'], 'salle', 'valeur inconnue : non relayée')
         self.assertEqual(self.api('/api/amis/ajouter', {'pseudo': 'Personne'}, jeton=j)[0], 404)
         self.assertEqual(self.api('/api/sante')[0], 404, 'route interne non relayée')
         self.assertEqual(self.api('/api/inscription', raw=b'{"x": "' + b'a' * 5000 + b'"}')[0], 413)

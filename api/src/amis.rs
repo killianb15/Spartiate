@@ -7,12 +7,13 @@
 
 use crate::{joueur, lire, Erreur, Etat, Rep, CLASSEMENT};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::HashMap;
 
 /// Lignes (amitiés et demandes, dans les deux sens) au plus par joueur.
 pub const AMIS_MAX: i64 = 100;
@@ -134,36 +135,64 @@ pub struct Ligne {
     arme: Option<String>,
 }
 
-/// Joueurs classés (au moins une partie), avec leur rang mondial ; `filtre` restreint les lignes rendues.
-fn classes(filtre: &str) -> String {
+/// Ordre d'un classement : `salle` (meilleure salle atteinte, par défaut) ou `ennemis` (ennemis tués au total).
+/// Égalités : l'autre critère, puis le plus ancien compte. La valeur reçue n'entre jamais dans la requête.
+pub fn ordre_classement(par: Option<&str>) -> (&'static str, &'static str) {
+    match par {
+        Some("ennemis") => ("ennemis", "ennemis DESC, record DESC, id"),
+        _ => ("salle", "record DESC, ennemis DESC, id"),
+    }
+}
+
+/// Joueurs classés (au moins une partie), avec leur rang mondial selon `ordre` ; `filtre` restreint les lignes rendues.
+fn classes(filtre: &str, ordre: &str) -> String {
     format!(
         "SELECT c.rang, c.pseudo, c.record, c.ennemis, c.parties, c.boss, b.heros, b.arme FROM (
            SELECT id, pseudo, record, ennemis, parties, boss,
-                  row_number() OVER (ORDER BY record DESC, ennemis DESC, id) AS rang
+                  row_number() OVER (ORDER BY {ordre}) AS rang
            FROM joueurs WHERE parties > 0) c
          LEFT JOIN LATERAL (SELECT heros, arme FROM parties p WHERE p.joueur = c.id ORDER BY salle DESC, jouee_le LIMIT 1) b ON true
          WHERE {filtre} ORDER BY c.rang"
     )
 }
 
-/// Classement mondial (les CLASSEMENT premiers) ; avec une session valide, la place du joueur (`moi`).
-pub async fn classement(State(e): State<Etat>, h: HeaderMap) -> Rep<serde_json::Value> {
-    let top = sqlx::query_as::<_, Ligne>(&format!("{} LIMIT $1", classes("true"))).bind(CLASSEMENT).fetch_all(&e.db).await?;
+/// Classement mondial (`?par=salle|ennemis`, les CLASSEMENT premiers, nombre de classés `total`) ;
+/// avec une session valide, la place du joueur (`moi`).
+pub async fn classement(State(e): State<Etat>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Rep<serde_json::Value> {
+    let (par, ordre) = ordre_classement(q.get("par").map(String::as_str));
+    let top = sqlx::query_as::<_, Ligne>(&format!("{} LIMIT $1", classes("true", ordre))).bind(CLASSEMENT).fetch_all(&e.db).await?;
+    let total = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM joueurs WHERE parties > 0").fetch_one(&e.db).await?;
     let moi = match joueur(&e.db, &h).await {
-        Ok(j) => sqlx::query_as::<_, Ligne>(&classes("c.id = $1")).bind(j).fetch_optional(&e.db).await?,
+        Ok(j) => sqlx::query_as::<_, Ligne>(&classes("c.id = $1", ordre)).bind(j).fetch_optional(&e.db).await?,
         Err(_) => None,
     };
-    Ok(Json(json!({ "classement": top, "moi": moi })))
+    Ok(Json(json!({ "par": par, "classement": top, "total": total, "moi": moi })))
 }
 
 /// Classement entre amis : le joueur et ses amis (rang mondial gardé, `place` = rang entre amis).
-pub async fn classement_amis(State(e): State<Etat>, h: HeaderMap) -> Rep<serde_json::Value> {
+pub async fn classement_amis(State(e): State<Etat>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Rep<serde_json::Value> {
     let j = joueur(&e.db, &h).await?;
+    let (par, ordre) = ordre_classement(q.get("par").map(String::as_str));
     let lignes = sqlx::query_as::<_, Ligne>(&classes(
         "c.id = $1 OR c.id IN (SELECT CASE WHEN de = $1 THEN vers ELSE de END FROM amis WHERE (de = $1 OR vers = $1) AND accepte)",
+        ordre,
     ))
     .bind(j)
     .fetch_all(&e.db)
     .await?;
-    Ok(Json(json!({ "classement": lignes })))
+    Ok(Json(json!({ "par": par, "classement": lignes })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordre_classement;
+
+    #[test]
+    fn ordre_du_classement() {
+        assert_eq!(ordre_classement(None).0, "salle");
+        assert_eq!(ordre_classement(Some("salle")).1, "record DESC, ennemis DESC, id");
+        assert_eq!(ordre_classement(Some("ennemis")).1, "ennemis DESC, record DESC, id");
+        // valeur inconnue (ou tentative d'injection) : ordre par défaut, jamais la valeur reçue
+        assert_eq!(ordre_classement(Some("id; DROP TABLE joueurs")).0, "salle");
+    }
 }

@@ -53,6 +53,7 @@ API_ROUTES = {('GET', '/api/profil'), ('GET', '/api/classement'), ('GET', '/api/
 FRIENDS_TTL = 5
 INVITE_GAP = 2
 IDENT_GAP = 2
+CLASSEMENT_PAR = {'salle', 'ennemis'}   # ordres des classements (api/src/amis.rs : ordre_classement)
 API_DOWN = 'Comptes indisponibles : le service des comptes ne répond pas (docker compose up -d).'
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{20,100}$')
 # derrière un proxy de confiance (nginx du VPS) : l'adresse du joueur est dans X-Real-IP, mais seulement
@@ -533,6 +534,10 @@ class Handler(SimpleHTTPRequestHandler):
             body = self.rfile.read(n)
         auth = self.headers.get('Authorization', '')
         token = auth[7:].strip() if auth.startswith('Bearer ') else ''
+        # seul paramètre relayé : l'ordre des classements (valeur connue, jamais le texte reçu tel quel)
+        par = re.search(r'(?:^|&)par=([a-z]+)', urlsplit(self.path).query)
+        if path in ('/api/classement', '/api/classement/amis') and par and par.group(1) in CLASSEMENT_PAR:
+            path += '?par=' + par.group(1)
         st, obj = api_call(method, path, body, token if TOKEN_RE.match(token) else '', self.client_ip())
         self.reply(st, obj)
 

@@ -51,8 +51,10 @@ les textes du jeu et les échanges avec l'utilisateur sont **en français**.
   de defis.rs alignés sur HEROES/WEAPONS. Scénario navigateur : `browser-test.mjs compte` (sur l'API de test).
 - **Amis** (`0003_amis.sql` : table `amis(de, vers, accepte)`, une ligne par paire ; `AMIS_MAX` 100, `ENVOYEES_MAX` 20
   demandes en attente). « Ajouter » envoie une demande ou accepte celle reçue ; « retirer » sert aussi à refuser/annuler.
-  Classements (`classes()` : rang mondial par `row_number`, héros/arme de la meilleure partie) : mondial (10 + `moi`),
-  entre amis (rang mondial en info-bulle). Menu : boutons Classement (onglets Monde / Amis) et Amis (`accountFriends`,
+  Classements (`classes(filtre, ordre)` : rang mondial par `row_number`, héros/arme de la meilleure partie) : mondial
+  (10 + `moi` + `total`), entre amis (rang mondial en info-bulle) ; `?par=salle` (meilleure salle) ou `ennemis` (ennemis
+  tués au total), `ordre_classement` ne met jamais la valeur reçue dans le SQL ; serveur.py ne relaie que `par` ∈
+  `CLASSEMENT_PAR`. Menu : onglets Monde / Amis et Salle max / Ennemis tués (`compte.top.par`, listes gardées par clé). Menu : boutons Classement (onglets Monde / Amis) et Amis (`accountFriends`,
   `friendAct`, `friendsHTML`, `topHTML`). En ligne (serveur.py) : `{t:'ident', token}` à l'ouverture du WebSocket
   (pseudo vérifié par l'API → `Conn.name/token`, présence), `{t:'friends'}` (amis d'après GET /api/amis, cache
   `FRIENDS_TTL`, avec en ligne / salon ouvert `code` / en partie `busy`), `{t:'invite', name}` (hôte d'un salon ouvert,
